@@ -9,6 +9,7 @@ Usage: python ace_cover.py SOURCE.wav STYLE OUTDIR [--model acestep-v15-sft]
 """
 import argparse
 import json
+import logging
 import os
 import shutil
 import time
@@ -35,6 +36,8 @@ def main():
     ap.add_argument("--steps", type=int, default=int(os.environ.get("ACE_STEPS", "50")))
     ap.add_argument("--device", default="mps")
     args = ap.parse_args()
+    # The model code logs "Cover mode: cover_noise_strength=..." at INFO under the root logger.
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
 
     from acestep.handler import AceStepHandler
     from acestep.inference import GenerationConfig, GenerationParams, generate_music
