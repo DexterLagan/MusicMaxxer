@@ -1,20 +1,29 @@
 #!/usr/bin/env bash
-# YuE2 "Reimagine": transcribed melody -> instrumental score -> new performance in the given style (MPS).
-#   ./yue2_cover.sh <results-folder>   (needs transcription/melody/score.abc from transcribe.sh)
+# YuE2 covers from SheetSage2 scores (MPS). Two takes:
+#   melody   : melody only, YuE2 writes new harmony and arrangement ("Reimagine")
+#   harmony  : melody + transcribed chords kept (--keep-harmony), closer to the original
+#   ./yue2_cover.sh <results-folder>   (needs transcription/ from transcribe.sh)
 set -euo pipefail
 source "$(dirname "$0")/config.sh"
 OUT="$1"; STYLE="$(cat "$OUT/style.txt")"
-ABC="$OUT/transcription/melody/score.abc"
-[[ -f "$ABC" ]] || die "No melody score at $ABC; run transcribe.sh first."
 SKILL="$YUE_DIR/skills/yue2-music/instrumental/scripts/instrumental.py"
-rm -rf "$OUT/yue2/prep"; mkdir -p "$OUT/yue2"
+rm -rf "$OUT/yue2"; mkdir -p "$OUT/yue2"
+failed=0
 
-# The skill's CPU-only preparation: move the melody to the instrument part, drop chords, build the request.
-"$YUE_DIR/.venv/bin/python" "$SKILL" cover --abc "$ABC" --style "$STYLE" --id cover \
-  --prepare-only --output "$OUT/yue2/prep"
+take() {  # take <name> <abc> [extra prepare flags]
+  local name="$1" abc="$2"; shift 2
+  [[ -f "$abc" ]] || { echo "No score at $abc; skipping $name"; failed=1; return; }
+  echo "== YuE2 $name take"
+  "$YUE_DIR/.venv/bin/python" "$SKILL" cover --abc "$abc" --style "$STYLE" --id "$name" \
+    --prepare-only --output "$OUT/yue2/prep-$name" "$@" || { failed=1; return; }
+  # The skill's own render step is CUDA-only, so render with the core YuE2 CLI on Apple Silicon.
+  (cd "$YUE_DIR" && PYTORCH_ENABLE_MPS_FALLBACK=1 uv run yue2 generate \
+     --request "$OUT/yue2/prep-$name/prepared/request.json" --device mps --output "$OUT/yue2/render") \
+     || { failed=1; return; }
+  cp "$OUT/yue2/render/$name/audio.flac" "$OUT/yue2/$name.flac" 2>/dev/null || true
+}
 
-# The skill's own render step is CUDA-only, so render with the core YuE2 CLI on Apple Silicon.
-cd "$YUE_DIR"
-PYTORCH_ENABLE_MPS_FALLBACK=1 uv run yue2 generate --request "$OUT/yue2/prep/prepared/request.json" \
-  --device mps --output "$OUT/yue2/render"
-echo "YuE2 cover: $OUT/yue2/render/cover/"
+take melody  "$OUT/transcription/melody/score.abc"
+take harmony "$OUT/transcription/leadsheet/score.abc" --keep-harmony
+echo "YuE2 takes: $OUT/yue2/*.flac"
+exit $failed

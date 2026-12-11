@@ -7,8 +7,8 @@ It runs three things on one WAV and puts everything in a single results folder:
 
 | Test | Engine | What it shows |
 |---|---|---|
-| Remaster | ACE-Step 1.5 `cover` (MLX), strengths 0.9 / 0.6 / 0.3 | How close an audio-conditioned restyle stays to your take |
-| Reimagine | SheetSage2 melody → YuE2 (MPS) | YuE2's score-based cover: your tune, a new arrangement |
+| Remaster | ACE-Step 1.5 SFT `cover` / `cover-nofsq` on MPS, melody retention 0.25–0.7 | How close an audio-conditioned restyle stays to your take |
+| Reimagine | SheetSage2 score → YuE2 (MPS), melody-only and keep-harmony takes | YuE2's score-based cover: your tune, new arrangement |
 | Transcribe | SheetSage2 lead sheet + Basic Pitch | Scores you can open in MuseScore/Logic for other instruments |
 
 ## 1. Install (once, about 30–60 min, about 35 GB)
@@ -36,8 +36,9 @@ The first run also downloads model weights, so it's slower than later runs.
 Results open in Finder:
 
 - `source.wav`: the clip that was used
-- `ace-step/cover-strength-*.wav`: Remaster takes
-- `yue2/render/cover/audio.flac`: Reimagine take (also `score.abc`)
+- `ace-step/A…D-*.wav`: Remaster takes, from least (A) to most (D) source retention
+- `yue2/melody.flac`, `yue2/harmony.flac`: YuE2 takes
+- `transcription/*/*-preview.wav`: plain-synth playback of what SheetSage2 heard (if this doesn't sound like your song, YuE2 can't either)
 - `transcription/leadsheet/*.mid` and `score.abc`: melody + chords
 - `transcription/basic-pitch/*.mid`: note-for-note guitar
 - `summary.md`: pass/fail and time per stage. Logs sit beside it.
@@ -45,6 +46,8 @@ Results open in Finder:
 Single stages can be re-run on an existing results folder: `./ace_cover.sh <folder>`, `./yue2_cover.sh <folder>`, `./transcribe.sh <folder>`.
 
 ## Known risks
+
+- ACE-Step's REST API on Mac uses the MLX DiT, which ignores `cover_noise_strength` (melody retention). The kit therefore runs ACE-Step in-process on PyTorch/MPS (`ace_cover.py`). Override the model with `ACE_MODEL=acestep-v15-turbo` for speed.
 
 - YuE2 on MPS is officially "experimental, acceptance pending". The pinned torch 2.14.1 contains the known MPS attention fixes.
 - The YuE2 skill's own render step is CUDA-only, so `yue2_cover.sh` uses the skill only to prepare the score and renders with the core `yue2` CLI.

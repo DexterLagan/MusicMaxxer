@@ -24,6 +24,22 @@ echo "SheetSage2 melody-only score (used by the YuE2 cover) ..."
 run_sheetsage melody-full melody
 
 
+echo "Rendering plain-synth previews of the SheetSage2 MIDI, to hear what YuE2 is given ..."
+"$SHEETSAGE_VENV/bin/python" - "$OUT/transcription" <<'PY'
+import sys, pathlib, numpy as np, pretty_midi, soundfile as sf
+root = pathlib.Path(sys.argv[1])
+for mid in sorted(root.glob("leadsheet/*.mid")) + sorted(root.glob("melody/*.mid")):
+    try:
+        audio = pretty_midi.PrettyMIDI(str(mid)).synthesize(fs=22050)
+    except Exception as exc:
+        print(f"  skip {mid.name}: {exc}"); continue
+    if audio.size and np.abs(audio).max() > 0:
+        audio = 0.8 * audio / np.abs(audio).max()
+        out = mid.with_name(mid.stem + "-preview.wav")
+        sf.write(out, audio, 22050)
+        print(f"  {out.relative_to(root)}")
+PY
+
 echo
 echo "Scores:"
 echo "  Lead sheet: $OUT/transcription/leadsheet/score.abc and *.mid"
