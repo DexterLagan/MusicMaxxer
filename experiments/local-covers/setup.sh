@@ -19,10 +19,19 @@ echo "Free disk on home volume: ${free_gb} GB (about 35 GB needed)"
 mkdir -p "$ENGINES" "$RESULTS"
 
 log "Hugging Face sign-in (SheetSage2 loads the gated MERT-v2 encoder)"
+HF_OK=1
 if ! uvx --from 'huggingface-hub[cli]' hf auth whoami >/dev/null 2>&1; then
-  echo "1) Accept the terms at https://huggingface.co/m-a-p/MERT-v2-FullSong"
-  echo "2) Paste a read token from https://huggingface.co/settings/tokens below."
-  uvx --from 'huggingface-hub[cli]' hf auth login
+  if [[ -t 0 ]]; then
+    echo "1) Accept the terms at https://huggingface.co/m-a-p/MERT-v2-FullSong"
+    echo "2) Paste a read token from https://huggingface.co/settings/tokens below."
+    uvx --from 'huggingface-hub[cli]' hf auth login || HF_OK=0
+  else
+    HF_OK=0
+  fi
+fi
+if [[ $HF_OK == 0 ]]; then
+  echo "Not signed in to Hugging Face: skipping the SheetSage2 model prefetch."
+  echo "Later, run in Terminal:  uvx --from 'huggingface-hub[cli]' hf auth login"
 fi
 
 log "YuE2 (main branch, macOS torch pin 2.14.1)"
@@ -39,7 +48,7 @@ VIRTUAL_ENV="$SHEETSAGE_VENV" uv pip install \
   safetensors==0.5.3 numpy==1.24.3 scipy==1.13.1 mir_eval==0.8.2 \
   pretty_midi==0.2.10 mido==1.3.3 setuptools==78.1.1 soundfile
 # Pre-fetch the pinned model so the first transcription doesn't stall on downloads.
-"$SHEETSAGE_VENV/bin/python" - <<PY
+[[ $HF_OK == 1 ]] && "$SHEETSAGE_VENV/bin/python" - <<PY || echo "SheetSage2 prefetch skipped or failed (see above)."
 from huggingface_hub import snapshot_download
 snapshot_download("m-a-p/SheetSage2", revision="$SHEETSAGE_REV")
 print("SheetSage2 ready")

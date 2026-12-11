@@ -24,6 +24,8 @@ Everything installs under `~/MusicMaxxer-LocalEngines` (set `WORK_DIR=/elsewhere
 
 ## 2. Run on one track
 
+Any format ffmpeg reads works (WAV, MP3, FLAC, AIFF); it is converted to a 48 kHz WAV clip first.
+
 ```bash
 ./run_all.sh "$HOME/Desktop/<your folder>/<track>.wav" \
   "90s alternative rock, full band, warm tape saturation, live drums, electric bass"

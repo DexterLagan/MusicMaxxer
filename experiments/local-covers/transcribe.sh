@@ -14,14 +14,15 @@ run_sheetsage() {  # <task> <folder>
     --device "$SHEETSAGE_DEVICE" --dtype "$dtype" --threads "$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 8)"
 }
 
+echo "Basic Pitch note-for-note MIDI ..."
+mkdir -p "$OUT/transcription/basic-pitch"
+"$BASICPITCH_VENV/bin/basic-pitch" "$OUT/transcription/basic-pitch" "$SRC" --sonify-midi --save-note-events
+
 echo "SheetSage2 lead sheet (melody + chords) ..."
 run_sheetsage full leadsheet
 echo "SheetSage2 melody-only score (used by the YuE2 cover) ..."
 run_sheetsage melody-full melody
 
-echo "Basic Pitch note-for-note MIDI ..."
-mkdir -p "$OUT/transcription/basic-pitch"
-"$BASICPITCH_VENV/bin/basic-pitch" "$OUT/transcription/basic-pitch" "$SRC" --sonify-midi --save-note-events
 
 echo
 echo "Scores:"
