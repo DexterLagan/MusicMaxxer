@@ -42,7 +42,7 @@ log "Basic Pitch (Spotify) for note-for-note guitar MIDI"
 if [[ ! -x "$BASICPITCH_VENV/bin/python" ]]; then
   uv venv -p 3.11 "$BASICPITCH_VENV"
 fi
-VIRTUAL_ENV="$BASICPITCH_VENV" uv pip install basic-pitch
+VIRTUAL_ENV="$BASICPITCH_VENV" uv pip install basic-pitch "setuptools<81"  # resampy still imports pkg_resources
 
 log "ACE-Step 1.5 (MLX backend on Apple Silicon)"
 [[ -d "$ACE_DIR/.git" ]] || git clone --depth 1 https://github.com/ACE-Step/ACE-Step-1.5.git "$ACE_DIR"
