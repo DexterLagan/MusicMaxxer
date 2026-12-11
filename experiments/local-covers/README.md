@@ -18,8 +18,7 @@ cd experiments/local-covers
 ./setup.sh
 ```
 
-You'll be asked for a Hugging Face read token once. Before pasting it, accept the terms on
-<https://huggingface.co/m-a-p/MERT-v2-FullSong>, because SheetSage2 needs that encoder.
+No Hugging Face account is needed: all models are public.
 Everything installs under `~/MusicMaxxer-LocalEngines` (set `WORK_DIR=/elsewhere` to move it).
 
 ## 2. Run on one track
