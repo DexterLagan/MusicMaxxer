@@ -130,6 +130,10 @@ src-tauri/     the Tauri shell — the only place that touches the network,
                bridge between the webview and everything else
 ui/            the compose/history frontend — vanilla TypeScript, no
                framework, talks to Rust exclusively through invoke()
+engines/       yue2_cover.py — the bridge the Cover tab runs in the local
+               YuE2 environment (embedded in the app at build time)
+experiments/   local-covers/ — install script and smoke tests for the local
+               engines
 design/        the original clickable HTML mockup used to validate the UI
                before any of it was built
 SPEC.md        the build contract — API behaviour (including everything
@@ -145,10 +149,16 @@ disagreed.
 
 ## Status
 
-Model, output format, and library location are all configurable from the
-collapsed panel on Compose. The Cover tab (remixing a reference track) and an
-optional offline/online lyric-assistant pass are designed in the spec but not
-yet built.
+Model, output format, and library location are configurable in Settings.
+
+The **Cover** tab makes local covers of your own recordings with
+[YuE2](https://github.com/multimodal-art-projection/YuE). The recording is
+transcribed to a score by SheetSage2, and YuE2 plays your melody as a new
+full-band instrumental. It runs on your machine, with no API key and no upload.
+Install the engines once with `experiments/local-covers/setup.sh` (Apple Silicon,
+about 35 GB). See `SPEC.md` §6.2.1 for the presets and what each take records.
+The MiniMax cover flow and the optional lyric assistant are designed in the spec
+but not yet built.
 
 ## License
 

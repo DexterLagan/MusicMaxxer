@@ -40,8 +40,12 @@
 
     <div class="body">
     <div class="pane-main">
+    <nav class="tabs" role="tablist">
+      <button class="tab is-on" id="tabCompose" role="tab" aria-selected="true">Compose</button>
+      <button class="tab" id="tabCover" role="tab" aria-selected="false">Cover <span class="tab-tag">local</span></button>
+    </nav>
     <div class="scroller">
-    <main class="compose">
+    <main class="compose" id="composePane">
       <div class="titlefield">
         <input id="songTitle" class="songtitle" placeholder="Untitled song" maxlength="80"
                aria-label="Song title" />
@@ -90,9 +94,66 @@
           report. Observed so far: 44 s to 106 s, unrelated to how long the take is.</p>
         <div class="bar"><i></i></div>
       </div>
-
-      <div id="notices"></div>
     </main>
+
+    <main class="compose" id="coverPane" hidden>
+      <div class="titlefield">
+        <input id="coverTitle" class="songtitle" placeholder="Untitled cover" maxlength="80"
+               aria-label="Cover title" />
+      </div>
+
+      <section class="field">
+        <div class="field-head"><label>Recording</label>
+          <span class="hint">WAV, MP3, FLAC, AIFF · the whole track is used</span></div>
+        <div class="folder-row">
+          <span class="folder-path" id="coverSource">No recording chosen</span>
+          <button class="btn" id="coverPick" type="button">Choose…</button>
+        </div>
+      </section>
+
+      <section class="field">
+        <div class="field-head"><label for="coverPreset">Preset</label></div>
+        <select class="select" id="coverPreset"></select>
+        <p class="preset-desc" id="coverPresetDesc"></p>
+      </section>
+
+      <section class="field">
+        <div class="field-head">
+          <label for="coverStyle">Style</label>
+          <span class="hint">instrumental · no vocals is added for you</span>
+          <button class="mini" id="coverStyleReset" type="button">Reset to preset</button>
+        </div>
+        <textarea id="coverStyle" rows="2"></textarea>
+      </section>
+
+      <section class="field cover-opts">
+        <label class="opt">Seed
+          <input class="input seed" id="coverSeed" type="number" min="0" step="1" /></label>
+        <label class="opt check"><input type="checkbox" id="coverRights" />
+          I hold the rights to this recording</label>
+      </section>
+
+      <div class="actions">
+        <button class="btn-accent" id="coverGenBtn" disabled>Generate cover</button>
+        <span class="kbd">⌘ ↵</span>
+        <span class="kbd right" id="engineLine">Checking the local engine…</span>
+      </div>
+
+      <div class="gen" id="coverGenPanel">
+        <div class="gen-top">
+          <strong id="coverStage">Starting</strong>
+          <button class="btn danger" id="coverCancelBtn">Cancel</button>
+          <span class="elapsed" id="coverElapsed">00:00</span>
+        </div>
+        <p>Runs on this computer: transcription, then YuE2. About 3 to 6 minutes for a
+          one-minute recording on an M5 Max, longer the first time.</p>
+        <div class="bar"><i></i></div>
+      </div>
+
+      <div class="engine-help" id="engineHelp" hidden></div>
+    </main>
+
+      <div class="compose notices-wrap"><div id="notices"></div></div>
     </div>
 
       <div class="player" id="player">

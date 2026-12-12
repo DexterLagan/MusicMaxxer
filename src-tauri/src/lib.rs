@@ -20,11 +20,13 @@ use studio::library::NewTake;
 use studio::{Credential, Keychain, Library, Recipe, SecretStore, Settings, StoredTake};
 use tokio_util::sync::CancellationToken;
 
+mod local_cover;
+
 pub struct AppState {
     store: Keychain,
-    settings: Mutex<Settings>,
+    pub(crate) settings: Mutex<Settings>,
     /// The in-flight generation, so Cancel has something to pull.
-    current: Mutex<Option<CancellationToken>>,
+    pub(crate) current: Mutex<Option<CancellationToken>>,
 }
 
 impl AppState {
@@ -40,7 +42,7 @@ impl AppState {
     /// `Library` is a thin path wrapper, so building one per call is cheap —
     /// far cheaper than a caching scheme that could go stale the moment the
     /// library location setting changes at runtime.
-    fn library(&self) -> Library {
+    pub(crate) fn library(&self) -> Library {
         Library::new(self.settings.lock().unwrap().effective_library_root())
     }
 }
@@ -253,6 +255,8 @@ async fn generate(
             extension: req.format.extension(),
             sample_rate: req.sample_rate.value(),
             bitrate: req.bitrate.map(Bitrate::value),
+            ai_note: None,
+            cover: None,
         })
         .map_err(|e| plain(e.to_string()))?;
 
@@ -381,6 +385,9 @@ fn save_settings(
     mut settings: Settings,
 ) -> Result<SettingsPayload, String> {
     settings.normalise();
+    // The engines folder has its own picker on the Cover tab; this form
+    // doesn't carry it, so keep whatever is set.
+    settings.engines_root = state.settings.lock().unwrap().engines_root.clone();
 
     if let Some(root) = &settings.library_root {
         std::fs::create_dir_all(root)
@@ -428,7 +435,7 @@ async fn generate_and_fetch(
 
 // ------------------------------------------------------------------- helpers
 
-fn plain(message: String) -> Failure {
+pub(crate) fn plain(message: String) -> Failure {
     Failure {
         message,
         code: None,
@@ -477,7 +484,12 @@ pub fn run() {
             available_models,
             get_settings,
             save_settings,
-            pick_library_folder
+            pick_library_folder,
+            local_cover::cover_presets,
+            local_cover::engine_status,
+            local_cover::pick_source_audio,
+            local_cover::set_engines_root,
+            local_cover::cover_generate
         ])
         .run(tauri::generate_context!())
         .expect("could not start MusicMaxxer");

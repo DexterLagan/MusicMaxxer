@@ -28,6 +28,11 @@ pub struct Settings {
     /// `None` means "use the platform default" — see `Library::default_root`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_root: Option<PathBuf>,
+    /// Where the local engines (YuE2, SheetSage2) are installed. `None` means
+    /// `~/MusicMaxxer-LocalEngines`, the folder `experiments/local-covers/setup.sh`
+    /// installs into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engines_root: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -40,6 +45,7 @@ impl Default for Settings {
             sample_rate: SampleRate::Hz44100,
             bitrate: None,
             library_root: None,
+            engines_root: None,
         }
     }
 }
@@ -86,6 +92,15 @@ impl Settings {
         self.library_root
             .clone()
             .unwrap_or_else(crate::library::Library::default_root)
+    }
+
+    /// The local engines folder actually in effect.
+    pub fn effective_engines_root(&self) -> PathBuf {
+        self.engines_root.clone().unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("MusicMaxxer-LocalEngines")
+        })
     }
 
     /// Drops the bitrate when the format ignores it (SPEC §3.1: mp3 only),

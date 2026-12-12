@@ -4,6 +4,7 @@
 // goes through a Rust command.
 
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 // ------------------------------------------------------------------- types
@@ -745,7 +746,9 @@ function renderHistory() {
     });
     row.addEventListener("click", () => {
       play(t);
-      void loadTakeIntoEditor(t);
+      // Local covers have no Compose form to restore: their recipe is the
+      // preset, the style and the reference recording in run.json.
+      if (!isLocalTake(t)) void loadTakeIntoEditor(t);
     });
 
     list.appendChild(row);
@@ -999,6 +1002,7 @@ function setGenerating(on: boolean) {
     stopTimer();
     refreshGenerate();
   }
+  refreshCoverGenerate();
 }
 
 function showTake(result: TakeResult) {
@@ -1102,8 +1106,12 @@ const typing = () => {
 };
 
 document.addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !els.genBtn.disabled) {
-    void generate();
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    if (activeTab === "cover") {
+      if (!cover.genBtn.disabled) void generateCover();
+    } else if (!els.genBtn.disabled) {
+      void generate();
+    }
     return;
   }
   if (e.key === "Escape" && els.scrim.classList.contains("is-on")) {
@@ -1123,6 +1131,219 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     scrub(e.shiftKey ? 30 : 5);
   }
+});
+
+// ------------------------------------------------------------ cover tab
+// SPEC §6.2: covers of the user's own recordings, rendered locally by YuE2.
+
+interface CoverPreset {
+  id: string;
+  name: string;
+  description: string;
+  engine: string;
+  plan: "melody" | "harmony";
+  style: string;
+  seed: number;
+}
+
+interface EngineStatus {
+  ok: boolean;
+  root: string;
+  missing: string[];
+}
+
+const cover = {
+  tabCompose: $<HTMLButtonElement>("tabCompose"),
+  tabCover: $<HTMLButtonElement>("tabCover"),
+  composePane: $<HTMLElement>("composePane"),
+  pane: $<HTMLElement>("coverPane"),
+  title: $<HTMLInputElement>("coverTitle"),
+  source: $<HTMLSpanElement>("coverSource"),
+  pick: $<HTMLButtonElement>("coverPick"),
+  preset: $<HTMLSelectElement>("coverPreset"),
+  presetDesc: $<HTMLParagraphElement>("coverPresetDesc"),
+  style: $<HTMLTextAreaElement>("coverStyle"),
+  styleReset: $<HTMLButtonElement>("coverStyleReset"),
+  seed: $<HTMLInputElement>("coverSeed"),
+  rights: $<HTMLInputElement>("coverRights"),
+  genBtn: $<HTMLButtonElement>("coverGenBtn"),
+  genPanel: $<HTMLDivElement>("coverGenPanel"),
+  stage: $<HTMLElement>("coverStage"),
+  cancelBtn: $<HTMLButtonElement>("coverCancelBtn"),
+  elapsed: $<HTMLSpanElement>("coverElapsed"),
+  engineLine: $<HTMLSpanElement>("engineLine"),
+  engineHelp: $<HTMLDivElement>("engineHelp"),
+};
+
+let activeTab: "compose" | "cover" = "compose";
+let presets: CoverPreset[] = [];
+let sourcePath: string | null = null;
+let engineOk = false;
+let coverTimer: number | undefined;
+
+function isLocalTake(t: Take): boolean {
+  return t.model.endsWith("(local)");
+}
+
+function showTab(tab: "compose" | "cover") {
+  activeTab = tab;
+  const onCover = tab === "cover";
+  cover.tabCompose.classList.toggle("is-on", !onCover);
+  cover.tabCover.classList.toggle("is-on", onCover);
+  cover.tabCompose.setAttribute("aria-selected", String(!onCover));
+  cover.tabCover.setAttribute("aria-selected", String(onCover));
+  cover.composePane.hidden = onCover;
+  cover.pane.hidden = !onCover;
+  if (onCover) void refreshEngine();
+}
+
+function currentPreset(): CoverPreset | undefined {
+  return presets.find((p) => p.id === cover.preset.value);
+}
+
+function applyPreset(resetStyle: boolean) {
+  const p = currentPreset();
+  if (!p) return;
+  cover.presetDesc.textContent = p.description;
+  if (resetStyle || !cover.style.value.trim()) cover.style.value = p.style;
+  if (resetStyle || !cover.seed.value) cover.seed.value = String(p.seed);
+  autogrow(cover.style);
+}
+
+function refreshCoverGenerate() {
+  cover.genBtn.disabled = generating || !engineOk || !sourcePath || !cover.rights.checked;
+  cover.genBtn.title = !engineOk
+    ? "The local engine isn't installed"
+    : !sourcePath
+      ? "Choose a recording first"
+      : !cover.rights.checked
+        ? "Confirm you hold the rights to the recording"
+        : "";
+}
+
+async function refreshEngine() {
+  try {
+    const st = await invoke<EngineStatus>("engine_status");
+    engineOk = st.ok;
+    cover.engineLine.textContent = st.ok ? "YuE2 · local" : "Local engine not found";
+    cover.engineLine.title = st.root;
+    cover.engineHelp.hidden = st.ok;
+    if (!st.ok) {
+      cover.engineHelp.innerHTML = `<strong>The local YuE2 engine isn't installed.</strong>
+        <p>Looked in <code>${escapeHtml(st.root)}</code>. Missing:</p>
+        <ul>${st.missing.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul>
+        <p>Install it with <code>experiments/local-covers/setup.sh</code> from the repository,
+        or point the app at the folder where it is installed.</p>
+        <div class="row">
+          <button class="btn" type="button" data-act="pick">Choose engines folder…</button>
+          <button class="btn" type="button" data-act="reset">Use the default</button>
+          <button class="btn" type="button" data-act="check">Check again</button>
+        </div>`;
+      cover.engineHelp.querySelector('[data-act="pick"]')!.addEventListener("click", () =>
+        void setEngines(true));
+      cover.engineHelp.querySelector('[data-act="reset"]')!.addEventListener("click", () =>
+        void setEngines(false));
+      cover.engineHelp.querySelector('[data-act="check"]')!.addEventListener("click", () =>
+        void refreshEngine());
+    }
+  } catch (e) {
+    engineOk = false;
+    cover.engineLine.textContent = String(e);
+  }
+  refreshCoverGenerate();
+}
+
+async function setEngines(pick: boolean) {
+  try {
+    await invoke<EngineStatus>("set_engines_root", { pick });
+  } catch (e) {
+    notice("error", escapeHtml(String(e)));
+  }
+  await refreshEngine();
+}
+
+async function loadPresets() {
+  presets = await invoke<CoverPreset[]>("cover_presets");
+  cover.preset.innerHTML = presets
+    .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
+    .join("");
+  applyPreset(true);
+}
+
+function setCoverGenerating(on: boolean) {
+  generating = on;
+  cover.genPanel.classList.toggle("is-on", on);
+  cover.genBtn.textContent = on ? "Generating…" : "Generate cover";
+  if (on) {
+    cover.stage.textContent = "Starting";
+    let seconds = 0;
+    cover.elapsed.textContent = "00:00";
+    coverTimer = window.setInterval(() => {
+      seconds += 1;
+      cover.elapsed.textContent =
+        `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+    }, 1000);
+  } else if (coverTimer !== undefined) {
+    window.clearInterval(coverTimer);
+    coverTimer = undefined;
+  }
+  refreshCoverGenerate();
+  refreshGenerate();
+}
+
+async function generateCover() {
+  if (generating || !sourcePath) return;
+  const p = currentPreset();
+  if (!p) return;
+  clearNotices();
+  setCoverGenerating(true);
+  const seed = Number.parseInt(cover.seed.value, 10);
+  try {
+    const result = await invoke<TakeResult>("cover_generate", {
+      req: {
+        title: cover.title.value.trim() || baseName(sourcePath),
+        source: sourcePath,
+        preset: p.id,
+        style: cover.style.value,
+        seed: Number.isFinite(seed) && seed >= 0 ? seed : null,
+        rights_confirmed: cover.rights.checked,
+      },
+    });
+    showTake(result);
+    await refreshHistory();
+    const fresh = takes.find((t) => t.dir === result.dir);
+    if (fresh) cue(fresh);
+  } catch (e) {
+    showFailure(toFailure(e));
+  } finally {
+    setCoverGenerating(false);
+  }
+}
+
+function baseName(path: string): string {
+  const name = path.split(/[\\/]/).pop() ?? path;
+  return name.replace(/\.[^.]+$/, "");
+}
+
+cover.tabCompose.addEventListener("click", () => showTab("compose"));
+cover.tabCover.addEventListener("click", () => showTab("cover"));
+cover.pick.addEventListener("click", async () => {
+  const path = await invoke<string | null>("pick_source_audio");
+  if (!path) return;
+  sourcePath = path;
+  cover.source.textContent = path;
+  cover.source.title = path;
+  if (!cover.title.value.trim()) cover.title.value = `${baseName(path)} (cover)`;
+  refreshCoverGenerate();
+});
+cover.preset.addEventListener("change", () => applyPreset(true));
+cover.styleReset.addEventListener("click", () => applyPreset(true));
+cover.style.addEventListener("input", () => autogrow(cover.style));
+cover.rights.addEventListener("change", refreshCoverGenerate);
+cover.genBtn.addEventListener("click", () => void generateCover());
+cover.cancelBtn.addEventListener("click", () => void invoke("cancel"));
+void listen<{ stage: string; label: string }>("cover-progress", (e) => {
+  cover.stage.textContent = e.payload.label;
 });
 
 // ------------------------------------------------------------------- boot
@@ -1156,3 +1377,4 @@ void refreshKeyStatus().then(() => {
 void refreshHistory().then(() => {
   if (takes[0]) cue(takes[0]);
 });
+void loadPresets().catch((e) => notice("error", escapeHtml(String(e))));

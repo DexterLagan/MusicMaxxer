@@ -24,9 +24,12 @@ reference audio (`music-cover`), the two-step cover preprocess workflow, a run
 history with full reproducibility metadata, a portable recipe file per song, an
 offline lyric-analysis toolkit, and a built-in player.
 
-**Out of scope:** local/self-hosted model weights (this app only ever talks to
-the hosted API), streaming output, any account/billing management, any cloud
-sync, any telemetry.
+**Also in scope (revision 3):** local covers of the user's own recordings with
+YuE2 (§6.2.1). The weights run on the user's machine in Python environments the
+app does not ship; the app starts them and reads their results.
+
+**Out of scope:** bundling or downloading model weights from inside the app,
+streaming output, any account/billing management, any cloud sync, any telemetry.
 
 **Optional and off by default:** the lyric assistant (§8.5) is the only feature
 that contacts a service other than MiniMax. The app must be completely usable
@@ -467,6 +470,43 @@ explicit checkbox confirming the user holds rights to the reference recording.
 Store the acknowledgement in `run.json`. This is not decoration — the model
 license prohibits infringing use, and the tool should make that a deliberate act
 rather than an accident.
+
+### 6.2.1 Local cover with YuE2 (implemented first)
+
+The Cover tab currently runs locally, not through MiniMax. It turns a recording
+into a new instrumental performance:
+
+1. SheetSage2 transcribes the recording into an ABC score (melody only, or melody
+   plus chords).
+2. YuE2's instrumental recipe moves the melody to the instrument part and builds
+   the request (`instrumental.py cover --prepare-only`).
+3. `yue2 generate` renders it on the GPU (`mps` on Apple Silicon).
+
+YuE2 never hears the recording's sound, only the score, so the result is a new
+arrangement of the user's tune, not a remaster of the take.
+
+**Presets** (`studio::presets`) are recipes that were listened to and kept:
+
+| Preset | Score | Notes |
+|---|---|---|
+| Full band, melody only | SheetSage2 `melody-full`, `cot=melody` | Cleanest result |
+| Full band, melody + chords | SheetSage2 `full`, `--keep-harmony` | Closer to the original, busier |
+
+Both use the style *"polished modern production of a guitar instrumental, warm
+full band arrangement, acoustic and electric guitars, bass, soft live drums,
+studio quality"* and seed 831001. The style is editable before generating.
+
+**Engine.** `engines/yue2_cover.py` is embedded in the app binary. It is run with
+the YuE2 environment's Python and prints JSON lines (`stage`, `done`, `error`).
+The engines folder defaults to `~/MusicMaxxer-LocalEngines`, the layout that
+`experiments/local-covers/setup.sh` installs. The tab checks for it and explains
+what's missing. Cancel kills the process, and nothing is written.
+
+**Receipt.** A take is saved like any other: `track.flac`, plus `run.json` with
+the engine, preset, plan, seed, style, reference file and SHA-256, rights
+acknowledgement, the exact YuE2 request and stage timings. `score/` holds the
+YuE2 input score, SheetSage2's transcription and its MIDI files. `song.md`
+records the cover reference. The rights gate above applies.
 
 ### 6.3 Settings
 

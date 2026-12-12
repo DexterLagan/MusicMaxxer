@@ -121,6 +121,11 @@ pub struct NewTake<'a> {
     pub sample_rate: u32,
     /// Only meaningful for mp3 (SPEC §3.1).
     pub bitrate: Option<u32>,
+    /// The AI disclosure for this take. `None` keeps the MiniMax wording, so
+    /// takes from a local engine can name the model that actually made them.
+    pub ai_note: Option<String>,
+    /// The reference recording, for covers (SPEC §6.2). Written to `song.md`.
+    pub cover: Option<crate::recipe::CoverRef>,
 }
 
 // ------------------------------------------------------------------- library
@@ -206,7 +211,7 @@ impl Library {
             audio_file: audio_file.clone(),
             duration_secs: take.duration_secs,
             bytes: take.audio.len() as u64,
-            generated_by_ai: ai_note(),
+            generated_by_ai: take.ai_note.unwrap_or_else(ai_note),
         };
 
         let json =
@@ -227,7 +232,7 @@ impl Library {
                 sample_rate: take.sample_rate,
                 bitrate: take.bitrate,
             },
-            cover: None,
+            cover: take.cover,
             caption: take.caption.to_owned(),
             lyrics: take.lyrics.to_owned(),
         };

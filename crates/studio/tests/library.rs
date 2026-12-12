@@ -28,6 +28,8 @@ fn take<'a>(title: &'a str, caption: &'a str, audio: &'a [u8]) -> NewTake<'a> {
         extension: "wav",
         sample_rate: 44100,
         bitrate: None,
+        ai_note: None,
+        cover: None,
     }
 }
 
