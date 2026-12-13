@@ -28,8 +28,12 @@ offline lyric-analysis toolkit, and a built-in player.
 YuE2 (§6.2.1). The weights run on the user's machine in Python environments the
 app does not ship; the app starts them and reads their results.
 
-**Out of scope:** bundling or downloading model weights from inside the app,
-streaming output, any account/billing management, any cloud sync, any telemetry.
+**Also in scope (revision 4):** ACE-Music V1 Flash as the default engine for
+Create and for covers (§6.5). Flash is installed separately (`acemusic`); the app
+starts its local service, sends it requests and saves what it renders. MiniMax
+stays as an optional cloud engine.
+
+**Out of scope:** bundling or downloading model weights from inside the app, any account/billing management, any cloud sync, any telemetry.
 
 **Optional and off by default:** the lyric assistant (§8.5) is the only feature
 that contacts a service other than MiniMax. The app must be completely usable
@@ -507,6 +511,60 @@ the engine, preset, plan, seed, style, reference file and SHA-256, rights
 acknowledgement, the exact YuE2 request and stage timings. `score/` holds the
 YuE2 input score, SheetSage2's transcription and its MIDI files. `song.md`
 records the cover reference. The rights gate above applies.
+
+### 6.5 ACE-Music V1 Flash (default engine)
+
+Flash runs on the user's machine as an HTTP service on `127.0.0.1`, on the first
+free port from 23765 (`GET /api/identity` answers `{"service":"acemusic"}`). The
+app finds it by probing 23765–23784, starts it with
+`~/.local/bin/acemusic service start --json --quiet` when it isn't running (the
+binary path is a setting), and stops it on quit only if the app started it. All
+calls are made from Rust (`src-tauri/src/flash.rs`); the webview never reaches
+the service.
+
+**Create.** Engine switch (Flash, MiniMax). With Flash:
+
+- *Style* is Flash's `caption`; *Lyrics* use `[Section - arrangement notes]` tags
+  and `(backing vocals)`. Curly braces are not supported. Style and lyrics
+  together are capped at 4,096 characters. A local checker flags braces,
+  unbalanced brackets, a sung line on a tag's line and unnumbered repeated
+  verses. Instrumental keeps only the tag lines.
+- *Advanced* exposes every request field: duration (default 180 s, or let the
+  model decide), BPM, key, beats per bar, seed, write-a-score-first, sampling per
+  stage (`plan`, `abc`, `music`: temperature, top-k, top-p, penalty, window), and
+  the DiT's sampler, steps, CFG scale, seam redo and score batch, plus how many
+  takes render at once. Blank means Flash's default; the placeholders show the
+  defaults Flash reports. Five sliders are views onto sampling fields:
+  Creativity (music temperature), Strangeness (music top-k), Variety (music
+  penalty), Score freedom (score temperature), Structure surprise (plan
+  temperature). The panel persists between launches.
+- *Takes* (1–8) becomes Flash's `batch`: seeds `seed`, `seed+1`, …
+- Flash's 200 examples and the user's saved prompts (`/api/prompts`) can be
+  loaded into the form; the current style and lyrics can be saved as a prompt.
+
+**Queue.** Each take is a Flash session. A tracker per session polls
+`/events`, and the right panel shows its stage, seed, plan (BPM, key, metre) and
+progress (audio rendered against the planned length), with Listen so far (a WAV
+of the PCM rendered so far, written to the app's data folder), Pause/Resume,
+Stop & keep and Discard. A finished or stopped take is downloaded as FLAC and
+saved into the library; saves are serialised so takes of one batch get distinct
+numbers.
+
+**Receipt.** `run.json` holds the request as sent, the Flash session id
+(`trace_id` and `request.session`), the seed actually used, and `request.options`
+— the request with every default filled in, as Flash reported it. `score.abc` is
+the score Flash wrote, when it wrote one.
+
+**History actions for Flash takes.** *Retake* keeps the first N seconds (default:
+the playhead, else 30 s) and writes the rest as a new take with a new or given
+seed. *Settings* loads every setting, seed included, so Generate renders the
+same take again.
+
+**Covers.** The default Cover presets use Flash: SheetSage2 transcribes the
+recording once (`yue2_cover.py transcribe`, melody + chords or melody only), the
+score is shown and editable, and Flash renders N takes that follow it (`score`,
+`duration` = the recording's length). There is no strength control: the score is
+the link to the original. The two YuE2 presets remain.
 
 ### 6.3 Settings
 

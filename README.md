@@ -127,11 +127,13 @@ crates/
                layout, the song.md recipe format, lyric structure-tag linting
 src-tauri/     the Tauri shell — the only place that touches the network,
                the filesystem, or the API key; every command is the sole
-               bridge between the webview and everything else
+               bridge between the webview and everything else. flash.rs
+               drives the local ACE-Music Flash service
 ui/            the compose/history frontend — vanilla TypeScript, no
                framework, talks to Rust exclusively through invoke()
-engines/       yue2_cover.py — the bridge the Cover tab runs in the local
-               YuE2 environment (embedded in the app at build time)
+engines/       yue2_cover.py — the bridge the Cover tab runs for SheetSage2
+               transcription and YuE2 renders (embedded in the app at build
+               time)
 experiments/   local-covers/ — install script and smoke tests for the local
                engines
 design/        the original clickable HTML mockup used to validate the UI
@@ -149,16 +151,20 @@ disagreed.
 
 ## Status
 
-Model, output format, and library location are configurable in Settings.
+**Create** uses [ACE-Music V1 Flash](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash)
+by default, on your own machine: style, lyrics with section notes, an Advanced
+panel with every generation setting, batches of takes that render in the right
+panel while you listen, retakes, and exact re-renders. Install Flash once
+(`acemusic`, about 10 GB of models); the app starts and stops its local service.
+MiniMax remains available as a cloud engine with your API key. See `SPEC.md` §6.5.
 
-The **Cover** tab makes local covers of your own recordings with
-[YuE2](https://github.com/multimodal-art-projection/YuE). The recording is
-transcribed to a score by SheetSage2, and YuE2 plays your melody as a new
-full-band instrumental. It runs on your machine, with no API key and no upload.
-Install the engines once with `experiments/local-covers/setup.sh` (Apple Silicon,
-about 35 GB). See `SPEC.md` §6.2.1 for the presets and what each take records.
-The MiniMax cover flow and the optional lyric assistant are designed in the spec
-but not yet built.
+The **Cover** tab makes covers of your own recordings. SheetSage2 transcribes the
+recording to a score, which you can edit, and Flash (default) or
+[YuE2](https://github.com/multimodal-art-projection/YuE) plays it as a new
+full-band instrumental. No API key and no upload. Install the transcription and
+YuE2 engines with `experiments/local-covers/setup.sh` (Apple Silicon). See
+`SPEC.md` §6.2.1 and §6.5. The MiniMax cover flow and the optional lyric
+assistant are designed in the spec but not yet built.
 
 ## License
 

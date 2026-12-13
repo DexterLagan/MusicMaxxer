@@ -285,7 +285,11 @@ pub async fn cover_transcribe(
     if !path.is_file() {
         return Err(plain(format!("Can't find {}", path.display())));
     }
-    let plan = if plan == "melody" { "melody" } else { "harmony" };
+    let plan = if plan == "melody" {
+        "melody"
+    } else {
+        "harmony"
+    };
     let root = state.settings.lock().unwrap().effective_engines_root();
     let python = root.join("engines/.venv-sheetsage2/bin/python");
     if !python.is_file() {
@@ -317,7 +321,10 @@ pub async fn cover_transcribe(
     Ok(Transcription {
         abc: field("abc").as_str().unwrap_or_default().to_owned(),
         duration: field("duration").as_f64().unwrap_or(0.0),
-        sha256: field("source_sha256").as_str().unwrap_or_default().to_owned(),
+        sha256: field("source_sha256")
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
         source,
         warnings: field("warnings"),
         secs: started.elapsed().as_secs_f64(),

@@ -277,7 +277,10 @@ pub async fn flash_status(state: tauri::State<'_, AppState>) -> Result<FlashStat
                 .and_then(Value::as_array)
                 .map(Vec::len)
                 .unwrap_or(0);
-            st.sampling_defaults = info.get("sampling_defaults").cloned().unwrap_or(Value::Null);
+            st.sampling_defaults = info
+                .get("sampling_defaults")
+                .cloned()
+                .unwrap_or(Value::Null);
         }
     }
     Ok(st)
@@ -461,7 +464,11 @@ pub async fn flash_generate(
     let ids: Vec<String> = reply
         .get("batch")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
         .filter(|v: &Vec<String>| !v.is_empty())
         .or_else(|| {
             reply
@@ -489,7 +496,12 @@ pub async fn flash_generate(
         caption: req.caption.trim().to_owned(),
         lyrics: body["lyrics"].as_str().unwrap_or_default().to_owned(),
         instrumental: req.instrumental || req.cover.is_some(),
-        kind: if req.cover.is_some() { "cover" } else { "create" }.to_owned(),
+        kind: if req.cover.is_some() {
+            "cover"
+        } else {
+            "create"
+        }
+        .to_owned(),
         request,
         cover,
         score: req.score.clone().filter(|s| !s.trim().is_empty()),
@@ -504,8 +516,18 @@ pub async fn flash_generate(
 fn track(app: &tauri::AppHandle, state: &AppState, id: String, mut ctx: JobContext) {
     ctx.discard = CancellationToken::new();
     let ctx = Arc::new(ctx);
-    state.flash.jobs.lock().unwrap().insert(id.clone(), ctx.clone());
-    state.flash.live.lock().unwrap().insert(id.clone(), Live::default());
+    state
+        .flash
+        .jobs
+        .lock()
+        .unwrap()
+        .insert(id.clone(), ctx.clone());
+    state
+        .flash
+        .live
+        .lock()
+        .unwrap()
+        .insert(id.clone(), Live::default());
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         follow(app, id, ctx).await;
@@ -747,7 +769,7 @@ async fn follow(app: tauri::AppHandle, id: String, ctx: Arc<JobContext>) {
     }
     state.flash.jobs.lock().unwrap().remove(&id);
     state.flash.live.lock().unwrap().remove(&id);
-    let _ = std::fs::remove_file(preview_path(&id));
+    clear_previews(&id, None);
 }
 
 async fn save(
@@ -757,7 +779,10 @@ async fn save(
     u: &JobUpdate,
     t: &Trace,
 ) -> Result<StoredTake, Failure> {
-    let bytes = state.flash.bytes(&format!("/api/sessions/{id}/flac")).await?;
+    let bytes = state
+        .flash
+        .bytes(&format!("/api/sessions/{id}/flac"))
+        .await?;
     // The options as Flash filled them in, defaults included: the exact recipe.
     let options = state
         .flash
@@ -935,10 +960,30 @@ pub fn take_request(state: tauri::State<'_, AppState>, dir: String) -> Result<Va
 
 // ---------------------------------------------------------------- preview
 
-fn preview_path(id: &str) -> PathBuf {
-    dirs_local()
-        .join("MusicMaxxer/preview")
-        .join(format!("{id}.wav"))
+fn preview_dir() -> PathBuf {
+    dirs_local().join("MusicMaxxer/preview")
+}
+
+/// Each preview gets its own name, so the player never serves a stale copy.
+fn preview_path(id: &str, end: u64) -> PathBuf {
+    preview_dir().join(format!("{id}-{end}.wav"))
+}
+
+/// Remove a take's previews, all of them or all but `keep`.
+fn clear_previews(id: &str, keep: Option<&Path>) {
+    let Ok(entries) = std::fs::read_dir(preview_dir()) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        let ours = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(&format!("{id}-")));
+        if ours && Some(p.as_path()) != keep {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
 }
 
 fn dirs_local() -> PathBuf {
@@ -962,7 +1007,9 @@ pub async fn flash_preview(
         .map(|l| l.audio_end)
         .unwrap_or(0);
     if end == 0 {
-        return Err(plain("No audio yet. Try again in a few seconds.".to_owned()));
+        return Err(plain(
+            "No audio yet. Try again in a few seconds.".to_owned(),
+        ));
     }
     const CHUNK: u64 = 1_536_000;
     let mut pcm: Vec<u8> = Vec::with_capacity((end * 4) as usize);
@@ -976,11 +1023,10 @@ pub async fn flash_preview(
         pcm.extend(f32_to_i16(&raw));
         start = stop;
     }
-    let path = preview_path(&id);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| plain(e.to_string()))?;
-    }
+    let path = preview_path(&id, end);
+    std::fs::create_dir_all(preview_dir()).map_err(|e| plain(e.to_string()))?;
     std::fs::write(&path, wav(&pcm, 48_000, 2)).map_err(|e| plain(e.to_string()))?;
+    clear_previews(&id, Some(&path));
     Ok((
         path.to_string_lossy().into_owned(),
         end as f64 / SAMPLE_RATE,
@@ -1048,7 +1094,10 @@ pub async fn flash_prompt(
             }
         }
         "delete" => {
-            body.insert("id".into(), prompt.get("id").cloned().unwrap_or(Value::Null));
+            body.insert(
+                "id".into(),
+                prompt.get("id").cloned().unwrap_or(Value::Null),
+            );
         }
         other => return Err(plain(format!("Unknown prompt action {other}"))),
     }
