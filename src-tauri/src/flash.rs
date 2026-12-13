@@ -780,10 +780,19 @@ async fn save(
     u: &JobUpdate,
     t: &Trace,
 ) -> Result<StoredTake, Failure> {
-    let bytes = state
-        .flash
-        .bytes(&format!("/api/sessions/{id}/flac"))
-        .await?;
+    // Flash can report `complete` a moment before the encoded file is on disk,
+    // and then answers 400 (os error 2). Give it a few seconds to catch up.
+    let mut attempt = 0;
+    let bytes = loop {
+        match state.flash.bytes(&format!("/api/sessions/{id}/flac")).await {
+            Ok(b) => break b,
+            Err(_) if attempt < 10 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     // The options as Flash filled them in, defaults included: the exact recipe.
     let options = state
         .flash
