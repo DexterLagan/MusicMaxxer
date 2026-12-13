@@ -9,6 +9,10 @@ line from stdout. Heavy tools write to <workdir>/engine.log, never to stdout.
   cover --engines-root ROOT --source FILE --style TEXT --workdir DIR [options]
       {"event": "stage", "stage": ID, "label": TEXT}   (several)
       {"event": "done", ...}  or  {"event": "error", "message": TEXT}
+  transcribe --engines-root ROOT --source FILE --workdir DIR [--plan melody|harmony]
+      The same stage events, then {"event": "done", "abc": TEXT, "duration": SECONDS,
+      "source_sha256": HEX, "score": PATH, "midi": [...]}. Used by the Flash cover
+      preset, which follows the score itself; needs SheetSage2 and ffmpeg only.
 
 The engines folder is the one the smoke-test kit installs
 (experiments/local-covers/setup.sh): ROOT/engines/YuE with its .venv, and
@@ -22,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import time
+import wave
 from pathlib import Path
 
 # SheetSage2 snapshot pinned by YuE2's instrumental cover recipe.
@@ -62,6 +67,56 @@ def run(cmd, log, cwd=None, env=None):
     if result.returncode:
         raise RuntimeError(f"{Path(str(cmd[1] if len(cmd) > 1 else cmd[0])).name} "
                            f"exited with code {result.returncode}")
+
+
+def transcribe(args) -> int:
+    root = Path(args.engines_root).expanduser()
+    p = layout(root)
+    missing = [f"{n} ({p[n]})" for n in ("transcribe", "sheetsage_python") if not p[n].exists()]
+    if not shutil.which("ffmpeg"):
+        missing.append("ffmpeg (install with: brew install ffmpeg)")
+    if missing:
+        emit(event="error", message="SheetSage2 isn't installed: missing " + ", ".join(missing))
+        return 2
+    work = Path(args.workdir)
+    work.mkdir(parents=True, exist_ok=True)
+    log_path = work / "engine.log"
+    timings = {}
+    env = dict(os.environ, PYTHONNOUSERSITE="1", PYTORCH_ENABLE_MPS_FALLBACK="1")
+    env.pop("PYTHONPATH", None)
+    with open(log_path, "a", encoding="utf-8") as log:
+        def stage(key, label, fn):
+            emit(event="stage", stage=key, label=label)
+            t0 = time.time()
+            fn()
+            timings[key] = round(time.time() - t0, 1)
+
+        source = work / "source.wav"
+        stage("audio", "Preparing the recording", lambda: run(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", args.source,
+             "-ar", "48000", source], log))
+        score_dir = work / "transcription"
+        task = "full" if args.plan == "harmony" else "melody-full"
+        dtype = "fp32" if args.sheetsage_device == "cpu" else "bf16"
+        stage("transcribe", "Transcribing the recording (SheetSage2)", lambda: run(
+            [p["sheetsage_python"], p["transcribe"], source, "--output", score_dir,
+             "--task", task, "--revision", SHEETSAGE_REVISION,
+             "--device", args.sheetsage_device, "--dtype", dtype], log, env=env))
+    score = score_dir / "score.abc"
+    if not score.is_file():
+        emit(event="error", message="SheetSage2 finished without writing a score",
+             log=str(log_path))
+        return 1
+    with wave.open(str(source), "rb") as w:
+        duration = w.getnframes() / float(w.getframerate())
+    manifest = score_dir / "transcription_manifest.json"
+    warnings = (json.loads(manifest.read_text(encoding="utf-8")).get("warnings", [])
+                if manifest.is_file() else [])
+    emit(event="done", abc=score.read_text(encoding="utf-8"), duration=round(duration, 2),
+         source_sha256=hashlib.sha256(Path(args.source).read_bytes()).hexdigest(),
+         score=str(score), midi=sorted(str(m) for m in score_dir.glob("*.mid")),
+         warnings=warnings, timings=timings, log=str(log_path))
+    return 0
 
 
 def cover(args) -> int:
@@ -148,6 +203,12 @@ def main() -> int:
     c.add_argument("--clip-seconds", type=float, default=0)
     c.add_argument("--device", default="mps")
     c.add_argument("--sheetsage-device", default="cpu")
+    t = sub.add_parser("transcribe")
+    t.add_argument("--engines-root", required=True)
+    t.add_argument("--source", required=True)
+    t.add_argument("--workdir", required=True)
+    t.add_argument("--plan", choices=("melody", "harmony"), default="harmony")
+    t.add_argument("--sheetsage-device", default="cpu")
     args = ap.parse_args()
     if args.command == "status":
         root = Path(args.engines_root).expanduser()
@@ -155,7 +216,7 @@ def main() -> int:
         emit(ok=not missing, missing=missing, root=str(root))
         return 0
     try:
-        return cover(args)
+        return transcribe(args) if args.command == "transcribe" else cover(args)
     except Exception as exc:  # report every failure as one JSON line
         emit(event="error", message=str(exc),
              log=str(Path(args.workdir) / "engine.log"))

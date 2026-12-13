@@ -372,6 +372,17 @@ impl Library {
         )))
     }
 
+    /// A take's `run.json`, for re-rendering or retaking it exactly. The take
+    /// dir is checked against the library root like everywhere else.
+    pub fn run_record(&self, take_dir: &str) -> Result<RunRecord, LibraryError> {
+        let dir = self.inside(take_dir)?;
+        let raw = std::fs::read_to_string(dir.join("run.json")).map_err(io)?;
+        serde_json::from_str(&raw).map_err(|e| LibraryError::Malformed {
+            what: "run.json".to_owned(),
+            why: e.to_string(),
+        })
+    }
+
     /// A take's own settings, reconstructed from its immutable `run.json` —
     /// used when the history rail loads a take back into the compose form
     /// (SPEC §7.3).

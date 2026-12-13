@@ -32,7 +32,8 @@ pub struct CoverPreset {
     pub name: &'static str,
     /// One line for the picker.
     pub description: &'static str,
-    /// The engine that runs it. Only `yue2` exists so far.
+    /// The engine that runs it: `flash` (ACE-Music V1 Flash plays the
+    /// transcribed score) or `yue2`.
     pub engine: &'static str,
     pub plan: ScorePlan,
     pub style: &'static str,
@@ -44,10 +45,35 @@ pub struct CoverPreset {
 const FULL_BAND_STYLE: &str = "polished modern production of a guitar instrumental, \
 warm full band arrangement, acoustic and electric guitars, bass, soft live drums, studio quality";
 
+/// Flash takes the caption as written, so the instrumental wording is part of
+/// the style rather than added by a bridge.
+const FLASH_FULL_BAND_STYLE: &str = "Instrumental guitar piece, polished modern production, \
+warm full band arrangement, acoustic and electric guitars, bass, soft live drums, studio quality, \
+no vocals";
+
 /// YuE2's instrumental recipe default seed, used for both kept takes.
 const DEFAULT_SEED: u64 = 831_001;
 
-pub const COVER_PRESETS: [CoverPreset; 2] = [
+/// The first preset is the default.
+pub const COVER_PRESETS: [CoverPreset; 4] = [
+    CoverPreset {
+        id: "flash-full-band-harmony",
+        name: "Full band, melody + chords (Flash)",
+        description: "Flash plays your transcribed melody and chords in the new style. Fast: about 15 s per take after transcription.",
+        engine: "flash",
+        plan: ScorePlan::Harmony,
+        style: FLASH_FULL_BAND_STYLE,
+        seed: DEFAULT_SEED,
+    },
+    CoverPreset {
+        id: "flash-full-band-melody",
+        name: "Full band, melody only (Flash)",
+        description: "Flash keeps your melody and writes its own harmony around it.",
+        engine: "flash",
+        plan: ScorePlan::Melody,
+        style: FLASH_FULL_BAND_STYLE,
+        seed: DEFAULT_SEED,
+    },
     CoverPreset {
         id: "yue2-full-band-melody",
         name: "Full band, melody only (YuE2)",
@@ -82,6 +108,12 @@ mod tests {
             assert_eq!(cover_preset(p.id).map(|q| q.name), Some(p.name));
         }
         assert!(cover_preset("nope").is_none());
+    }
+
+    #[test]
+    fn flash_is_the_default_cover_engine() {
+        assert_eq!(COVER_PRESETS[0].engine, "flash");
+        assert!(COVER_PRESETS.iter().any(|p| p.engine == "yue2"));
     }
 
     #[test]

@@ -91,7 +91,7 @@ fn check_engines(root: &Path) -> Vec<String> {
 }
 
 /// Apps started from Finder get a bare PATH, without Homebrew.
-fn search_path() -> String {
+pub(crate) fn search_path() -> String {
     let mut parts: Vec<String> = vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()];
     if let Ok(p) = std::env::var("PATH") {
         parts.push(p);
@@ -107,7 +107,7 @@ fn which_ffmpeg() -> Option<PathBuf> {
 }
 
 /// Seconds of audio in a FLAC file, from its STREAMINFO block.
-fn flac_seconds(bytes: &[u8]) -> f64 {
+pub(crate) fn flac_seconds(bytes: &[u8]) -> f64 {
     if bytes.len() < 26 || &bytes[0..4] != b"fLaC" {
         return 0.0;
     }
@@ -180,63 +180,19 @@ pub fn set_engines_root(
     Ok(engine_status(state))
 }
 
-#[tauri::command]
-pub async fn cover_generate(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    req: CoverRequest,
-) -> Result<TakeResult, Failure> {
-    if !req.rights_confirmed {
-        return Err(plain(
-            "Confirm that you hold the rights to this recording first.".to_owned(),
-        ));
-    }
-    let source = PathBuf::from(&req.source);
-    if !source.is_file() {
-        return Err(plain(format!("Can't find {}", source.display())));
-    }
-    let preset =
-        cover_preset(&req.preset).ok_or_else(|| plain(format!("Unknown preset {}", req.preset)))?;
-    let style = if req.style.trim().is_empty() {
-        preset.style.to_owned()
-    } else {
-        req.style.trim().to_owned()
-    };
-    let seed = req.seed.unwrap_or(preset.seed);
-
-    let root = state.settings.lock().unwrap().effective_engines_root();
-    let missing = check_engines(&root);
-    if !missing.is_empty() {
-        return Err(plain(format!(
-            "The local YuE2 engine isn't installed. Missing: {}",
-            missing.join("; ")
-        )));
-    }
-
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let work = std::env::temp_dir().join(format!("musicmaxxer-cover-{stamp}"));
-    std::fs::create_dir_all(&work).map_err(|e| plain(e.to_string()))?;
-    let bridge = work.join("yue2_cover.py");
-    std::fs::write(&bridge, BRIDGE).map_err(|e| plain(e.to_string()))?;
-
-    let mut child = tokio::process::Command::new(yue_python(&root))
-        .arg(&bridge)
-        .arg("cover")
-        .arg("--engines-root")
-        .arg(&root)
-        .arg("--source")
-        .arg(&source)
-        .arg("--style")
-        .arg(&style)
-        .arg("--workdir")
-        .arg(work.join("job"))
-        .arg("--plan")
-        .arg(preset.plan.as_str())
-        .arg("--seed")
-        .arg(seed.to_string())
+/// Run the bridge, relay its stages as `cover-progress`, and return its
+/// `done` line. Cancel kills it.
+async fn run_bridge(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    python: &Path,
+    bridge: &Path,
+    args: Vec<std::ffi::OsString>,
+    work: &Path,
+) -> Result<BridgeEvent, Failure> {
+    let mut child = tokio::process::Command::new(python)
+        .arg(bridge)
+        .args(args)
         .env("PATH", search_path())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -246,7 +202,6 @@ pub async fn cover_generate(
 
     let token = CancellationToken::new();
     *state.current.lock().unwrap() = Some(token.clone());
-    let started = std::time::Instant::now();
 
     let stdout = child.stdout.take().expect("stdout is piped");
     let mut lines = BufReader::new(stdout).lines();
@@ -283,21 +238,153 @@ pub async fn cover_generate(
     }
     let _ = child.wait().await;
     state.current.lock().unwrap().take();
-    let elapsed = started.elapsed().as_secs_f64();
 
-    let done = match (done, error) {
-        (Some(d), _) => d,
+    match (done, error) {
+        (Some(d), _) => Ok(d),
         (None, Some(e)) => {
             let log = e.log.map(|l| format!(" Details: {l}")).unwrap_or_default();
-            return Err(plain(format!("{}{log}", e.message)));
+            Err(plain(format!("{}{log}", e.message)))
         }
-        (None, None) => {
-            return Err(plain(format!(
-                "The local engine stopped without a result. Details: {}",
-                work.join("job/engine.log").display()
-            )))
-        }
+        (None, None) => Err(plain(format!(
+            "The local engine stopped without a result. Details: {}",
+            work.join("job/engine.log").display()
+        ))),
+    }
+}
+
+fn scratch(kind: &str) -> Result<PathBuf, Failure> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let work = std::env::temp_dir().join(format!("musicmaxxer-{kind}-{stamp}"));
+    std::fs::create_dir_all(&work).map_err(|e| plain(e.to_string()))?;
+    Ok(work)
+}
+
+#[derive(Debug, Serialize)]
+pub struct Transcription {
+    pub abc: String,
+    pub duration: f64,
+    pub sha256: String,
+    pub source: String,
+    pub warnings: serde_json::Value,
+    pub secs: f64,
+}
+
+/// Transcribe a recording to an ABC score with SheetSage2, for the Flash
+/// cover preset: Flash then plays that score in the new style.
+#[tauri::command]
+pub async fn cover_transcribe(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    source: String,
+    plan: String,
+) -> Result<Transcription, Failure> {
+    let path = PathBuf::from(&source);
+    if !path.is_file() {
+        return Err(plain(format!("Can't find {}", path.display())));
+    }
+    let plan = if plan == "melody" { "melody" } else { "harmony" };
+    let root = state.settings.lock().unwrap().effective_engines_root();
+    let python = root.join("engines/.venv-sheetsage2/bin/python");
+    if !python.is_file() {
+        return Err(plain(format!(
+            "SheetSage2 isn't installed (expected {}). Install it with \
+             experiments/local-covers/setup.sh.",
+            python.display()
+        )));
+    }
+    let work = scratch("transcribe")?;
+    let bridge = work.join("yue2_cover.py");
+    std::fs::write(&bridge, BRIDGE).map_err(|e| plain(e.to_string()))?;
+    let args: Vec<std::ffi::OsString> = vec![
+        "transcribe".into(),
+        "--engines-root".into(),
+        root.into(),
+        "--source".into(),
+        path.into(),
+        "--workdir".into(),
+        work.join("job").into(),
+        "--plan".into(),
+        plan.into(),
+    ];
+    let started = std::time::Instant::now();
+    let done = run_bridge(&app, &state, &python, &bridge, args, &work).await;
+    let _ = std::fs::remove_dir_all(&work);
+    let done = done?;
+    let field = |k: &str| done.rest.get(k).cloned().unwrap_or(serde_json::Value::Null);
+    Ok(Transcription {
+        abc: field("abc").as_str().unwrap_or_default().to_owned(),
+        duration: field("duration").as_f64().unwrap_or(0.0),
+        sha256: field("source_sha256").as_str().unwrap_or_default().to_owned(),
+        source,
+        warnings: field("warnings"),
+        secs: started.elapsed().as_secs_f64(),
+    })
+}
+
+#[tauri::command]
+pub async fn cover_generate(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    req: CoverRequest,
+) -> Result<TakeResult, Failure> {
+    if !req.rights_confirmed {
+        return Err(plain(
+            "Confirm that you hold the rights to this recording first.".to_owned(),
+        ));
+    }
+    let source = PathBuf::from(&req.source);
+    if !source.is_file() {
+        return Err(plain(format!("Can't find {}", source.display())));
+    }
+    let preset =
+        cover_preset(&req.preset).ok_or_else(|| plain(format!("Unknown preset {}", req.preset)))?;
+    if preset.engine != "yue2" {
+        return Err(plain(format!(
+            "{} runs on Flash, not through this command.",
+            preset.name
+        )));
+    }
+    let style = if req.style.trim().is_empty() {
+        preset.style.to_owned()
+    } else {
+        req.style.trim().to_owned()
     };
+    let seed = req.seed.unwrap_or(preset.seed);
+
+    let root = state.settings.lock().unwrap().effective_engines_root();
+    let missing = check_engines(&root);
+    if !missing.is_empty() {
+        return Err(plain(format!(
+            "The local YuE2 engine isn't installed. Missing: {}",
+            missing.join("; ")
+        )));
+    }
+
+    let work = scratch("cover")?;
+    let bridge = work.join("yue2_cover.py");
+    std::fs::write(&bridge, BRIDGE).map_err(|e| plain(e.to_string()))?;
+
+    let args: Vec<std::ffi::OsString> = vec![
+        "cover".into(),
+        "--engines-root".into(),
+        root.clone().into(),
+        "--source".into(),
+        source.clone().into(),
+        "--style".into(),
+        style.clone().into(),
+        "--workdir".into(),
+        work.join("job").into(),
+        "--plan".into(),
+        preset.plan.as_str().into(),
+        "--seed".into(),
+        seed.to_string().into(),
+    ];
+    let started = std::time::Instant::now();
+    let done = run_bridge(&app, &state, &yue_python(&root), &bridge, args, &work).await?;
+    let elapsed = started.elapsed().as_secs_f64();
 
     let field = |k: &str| done.rest.get(k).cloned().unwrap_or(serde_json::Value::Null);
     let audio_path = field("audio")

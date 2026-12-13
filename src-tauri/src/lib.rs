@@ -20,6 +20,7 @@ use studio::library::NewTake;
 use studio::{Credential, Keychain, Library, Recipe, SecretStore, Settings, StoredTake};
 use tokio_util::sync::CancellationToken;
 
+mod flash;
 mod local_cover;
 
 pub struct AppState {
@@ -27,6 +28,11 @@ pub struct AppState {
     pub(crate) settings: Mutex<Settings>,
     /// The in-flight generation, so Cancel has something to pull.
     pub(crate) current: Mutex<Option<CancellationToken>>,
+    /// The local Flash service and the takes it is rendering.
+    pub(crate) flash: flash::FlashState,
+    /// Library saves one at a time, so takes finishing together each claim
+    /// their own take number.
+    pub(crate) save_lock: Mutex<()>,
 }
 
 impl AppState {
@@ -35,6 +41,8 @@ impl AppState {
             store: Keychain,
             settings: Mutex::new(Settings::load()),
             current: Mutex::new(None),
+            flash: flash::FlashState::new(),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -151,6 +159,8 @@ pub struct SettingsPayload {
     /// Whether `library_root` above is a user override or the platform
     /// default, so the UI knows whether "Reset to default" has anything to do.
     pub is_custom_library_root: bool,
+    /// `flash` (local, the default) or `minimax` (cloud).
+    pub engine: String,
 }
 
 fn settings_payload(s: &Settings) -> SettingsPayload {
@@ -161,6 +171,7 @@ fn settings_payload(s: &Settings) -> SettingsPayload {
         bitrate: s.bitrate.map(Bitrate::value),
         library_root: s.effective_library_root().to_string_lossy().into_owned(),
         is_custom_library_root: s.library_root.is_some(),
+        engine: s.engine.as_str().to_owned(),
     }
 }
 
@@ -387,7 +398,12 @@ fn save_settings(
     settings.normalise();
     // The engines folder has its own picker on the Cover tab; this form
     // doesn't carry it, so keep whatever is set.
-    settings.engines_root = state.settings.lock().unwrap().engines_root.clone();
+    {
+        let current = state.settings.lock().unwrap();
+        settings.engines_root = current.engines_root.clone();
+        settings.engine = current.engine;
+        settings.acemusic = current.acemusic.clone();
+    }
 
     if let Some(root) = &settings.library_root {
         std::fs::create_dir_all(root)
@@ -398,6 +414,18 @@ fn save_settings(
     let payload = settings_payload(&settings);
     *state.settings.lock().unwrap() = settings;
     Ok(payload)
+}
+
+/// Switch the Create screen between Flash (local) and MiniMax (cloud).
+#[tauri::command]
+fn set_engine(
+    state: tauri::State<'_, AppState>,
+    engine: studio::Engine,
+) -> Result<SettingsPayload, String> {
+    let mut s = state.settings.lock().unwrap();
+    s.engine = engine;
+    s.save().map_err(|e| e.to_string())?;
+    Ok(settings_payload(&s))
 }
 
 /// A native folder picker, so the library location can be changed without
@@ -489,8 +517,27 @@ pub fn run() {
             local_cover::engine_status,
             local_cover::pick_source_audio,
             local_cover::set_engines_root,
-            local_cover::cover_generate
+            local_cover::cover_generate,
+            local_cover::cover_transcribe,
+            flash::flash_status,
+            flash::flash_start,
+            flash::flash_stop,
+            flash::flash_generate,
+            flash::flash_control,
+            flash::flash_retake,
+            flash::flash_preview,
+            flash::flash_examples,
+            flash::flash_prompts,
+            flash::flash_prompt,
+            flash::take_request,
+            set_engine
         ])
-        .run(tauri::generate_context!())
-        .expect("could not start MusicMaxxer");
+        .build(tauri::generate_context!())
+        .expect("could not start MusicMaxxer")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                use tauri::Manager;
+                flash::shutdown_if_started(&app.state::<AppState>());
+            }
+        });
 }

@@ -17,4 +17,4 @@ pub use library::{Library, LibraryError, NewTake, RunRecord, StoredTake, TakeMet
 pub use lyrics::{stray_tags, StrayTag, TAGS};
 pub use presets::{cover_preset, CoverPreset, ScorePlan, COVER_PRESETS};
 pub use recipe::{CoverRef, Recipe, RecipeError};
-pub use settings::Settings;
+pub use settings::{Engine, Settings};
