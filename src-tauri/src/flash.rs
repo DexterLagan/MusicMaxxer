@@ -604,6 +604,7 @@ fn apply(u: &mut JobUpdate, t: &mut Trace, ev: &Value, live_end: &mut u64) {
             }
             t.metadata = m;
         }
+        // Flash streams the whole score so far in each `abc` event; the last one is final.
         "abc" => t.abc_partial = ev.get("text").and_then(Value::as_str).map(str::to_owned),
         "abc_final" => t.abc_final = ev.get("text").and_then(Value::as_str).map(str::to_owned),
         "lm_progress" => {
@@ -810,7 +811,7 @@ async fn save(
         "status": u.status,
         "render_secs": u.elapsed,
         "warnings": t.warnings,
-        "has_score": t.abc_final.is_some() || ctx.score.is_some(),
+        "has_score": t.abc_final.is_some() || t.abc_partial.is_some() || ctx.score.is_some(),
     });
 
     let stored = {
