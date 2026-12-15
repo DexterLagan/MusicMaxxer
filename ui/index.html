@@ -256,7 +256,8 @@
           </select></label>
         <label class="opt flash-cover-only" title="Flash stops at this length. Longer than the recording repeats the melody to fill it.">Length
           <span class="rec-bpm"><input class="input" id="coverLength" type="number" min="5" max="600"
-            step="1" placeholder="as recorded" /> s</span></label>
+            step="1" placeholder="auto"
+            title="Leave blank to match the recording. Longer repeats the melody to fill it; shorter stops early." /> s</span></label>
         <label class="opt flash-cover-only freedom" title="Flash has no strength setting for covers: it plays the score as written. This is its music temperature, which loosens how the score is played. Double-click to reset.">Freedom
           <input type="range" id="coverFreedom" min="0.5" max="1.5" step="0.05" />
           <span class="val" id="coverFreedomVal"></span></label>
