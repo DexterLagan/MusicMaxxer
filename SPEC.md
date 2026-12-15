@@ -563,8 +563,47 @@ same take again.
 **Covers.** The default Cover presets use Flash: SheetSage2 transcribes the
 recording once (`yue2_cover.py transcribe`, melody + chords or melody only), the
 score is shown and editable, and Flash renders N takes that follow it (`score`,
-`duration` = the recording's length). There is no strength control: the score is
-the link to the original. The two YuE2 presets remain.
+`duration`). The two YuE2 presets remain.
+
+- *Length* defaults to the recording's length. A shorter length makes Flash stop
+  early; a longer one repeats the score whole (each voice separately, one final
+  barline) until it covers the length, so the melody carries on rather than
+  leaving Flash past the end of its score.
+- There is no audio strength control, because Flash has none: it never hears the
+  recording, and a given score replaces the one it would write
+  (`acemusic/options.py`). The two real levers are melody only vs. melody +
+  chords (the presets) and *Freedom*, which is Flash's music temperature
+  (`sampling.music.temperature`, 0.5 to 1.5), shown as such. Untouched, it sends
+  nothing and Flash uses its default. `cfg_scale` (Advanced) weighs the style
+  text, not the score.
+
+### 6.6 Hum to track
+
+*Record…* beside *Choose…* in the Cover tab opens a recorder: tempo (40 to 240
+BPM), beats per bar (3, 4, 6), and a click that plays through the take (on by
+default; headphones keep it out of the microphone). One bar of clicks counts in,
+then the take records until Stop (at most ten minutes), with a level meter.
+
+- The webview records with Web Audio (raw input: no echo cancelling, noise
+  suppression or gain control), so the click and the samples share one clock,
+  and drops everything before the first downbeat. The WAV goes to
+  `save_recording` as a raw IPC body, with tempo and metre as headers. Rust
+  saves it to `<local data>/MusicMaxxer/recordings/hum-<unix time>.wav` with a
+  `.json` beside it holding `{bpm, beats}`, so a re-picked or reloaded hum is
+  scored the same way.
+- A hum switches the tab to the Flash melody preset. Generate runs
+  `hum_transcribe`: `engines/hum_score.py` in the Basic Pitch environment
+  (`engines/.venv-basic-pitch`, installed by the local-covers kit). Basic Pitch
+  finds the notes between 70 Hz and 1 kHz (the clicks are at 1.8 and 2.4 kHz),
+  overlaps are reduced to one voice, the grid is shifted by up to half a
+  sixteenth to fit the onsets, notes snap to sixteenths at the recorded tempo,
+  the key is estimated (Krumhansl), and the script writes single-voice ABC
+  (`L:1/16`, ties across barlines, accidentals per bar). Silent bars at either
+  end are dropped. The score is shown and editable like any cover score, and
+  its length (whole bars at the tempo) is the default *Length*.
+- The take's receipt records `score_from: "hum"`.
+- macOS: `src-tauri/Info.plist` carries `NSMicrophoneUsageDescription`, and
+  `Entitlements.plist` the audio-input entitlement for a hardened runtime.
 
 ### 6.3 Settings
 
