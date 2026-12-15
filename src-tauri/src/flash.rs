@@ -681,6 +681,28 @@ async fn follow(app: tauri::AppHandle, id: String, ctx: Arc<JobContext>) {
                 v
             }
             Err(e) => {
+                // A song still waiting in Flash's queue has no event log yet,
+                // so /events answers 400 "No such file or directory". Its own
+                // record still answers: keep waiting while it says queued.
+                if let Some(status) = session_status(&state, &id).await {
+                    misses = 0;
+                    if status == "failed" {
+                        u.status = status;
+                        u.label = "Failed".into();
+                        u.error = Some(e.message);
+                        let _ = app.emit("flash-job", &u);
+                        break;
+                    }
+                    if u.status != status {
+                        u.status = status;
+                        let _ = app.emit("flash-job", &u);
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                        _ = ctx.discard.cancelled() => {}
+                    }
+                    continue;
+                }
                 misses += 1;
                 if misses >= 30 {
                     u.status = "failed".into();
@@ -771,6 +793,15 @@ async fn follow(app: tauri::AppHandle, id: String, ctx: Arc<JobContext>) {
     state.flash.jobs.lock().unwrap().remove(&id);
     state.flash.live.lock().unwrap().remove(&id);
     clear_previews(&id, None);
+}
+
+/// A song's status from its record (`GET /api/sessions/{id}`), which exists
+/// from the moment Flash accepts it, unlike its event log.
+async fn session_status(state: &AppState, id: &str) -> Option<String> {
+    let song = state.flash.get(&format!("/api/sessions/{id}")).await.ok()?;
+    song.get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 async fn save(
