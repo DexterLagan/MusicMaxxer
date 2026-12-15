@@ -1,7 +1,7 @@
 //! Persisted output settings. SPEC §6.3.
 
 use minimax::{AudioFormat, Bitrate, Model, SampleRate};
-use studio::Settings;
+use studio::{Engine, Settings};
 use tempfile::TempDir;
 
 fn path(dir: &TempDir) -> std::path::PathBuf {
@@ -28,6 +28,9 @@ fn a_saved_settings_file_reads_back_identical() {
         sample_rate: SampleRate::Hz32000,
         bitrate: Some(Bitrate::Kbps128),
         library_root: Some("/tmp/somewhere".into()),
+        engines_root: Some("/tmp/engines".into()),
+        engine: Engine::Minimax,
+        acemusic: Some("/opt/acemusic".into()),
     };
 
     s.save_to(&path(&dir)).unwrap();
@@ -101,4 +104,35 @@ fn normalise_keeps_bitrate_for_mp3() {
     };
     s.normalise();
     assert_eq!(s.bitrate, Some(Bitrate::Kbps256));
+}
+
+#[test]
+fn engines_root_defaults_to_the_kit_folder_under_home() {
+    let s = Settings::default();
+    assert!(s
+        .effective_engines_root()
+        .ends_with("MusicMaxxer-LocalEngines"));
+    let custom = Settings {
+        engines_root: Some("/opt/engines".into()),
+        ..Settings::default()
+    };
+    assert_eq!(
+        custom.effective_engines_root(),
+        std::path::PathBuf::from("/opt/engines")
+    );
+}
+
+#[test]
+fn flash_is_the_default_engine_even_for_an_older_settings_file() {
+    let dir = TempDir::new().unwrap();
+    assert_eq!(Settings::default().engine, Engine::Flash);
+    std::fs::write(
+        path(&dir),
+        r#"{"model":"music-3.0","format":"wav","sample_rate":44100}"#,
+    )
+    .unwrap();
+    let s = Settings::load_from(&path(&dir));
+    assert_eq!(s.engine, Engine::Flash);
+    assert_eq!(s.model, Model::Music30);
+    assert!(s.effective_acemusic().ends_with(".local/bin/acemusic"));
 }

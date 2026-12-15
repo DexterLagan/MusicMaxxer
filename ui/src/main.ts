@@ -4,6 +4,7 @@
 // goes through a Rust command.
 
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 
 // ------------------------------------------------------------------- types
@@ -60,7 +61,10 @@ interface SettingsPayload {
   bitrate: number | null;
   library_root: string;
   is_custom_library_root: boolean;
+  engine: Engine;
 }
+
+type Engine = "flash" | "minimax";
 
 /** `studio::Recipe` — the parsed contents of a song.md. */
 interface Recipe {
@@ -105,6 +109,7 @@ const els = {
   caption: $<HTMLTextAreaElement>("caption"),
   lyrics: $<HTMLTextAreaElement>("lyrics"),
   lyricsLabel: $<HTMLLabelElement>("lyricsLabel"),
+  captionLabel: $<HTMLLabelElement>("captionLabel"),
   lengthHint: $<HTMLSpanElement>("lengthHint"),
   capCount: $<HTMLSpanElement>("capCount"),
   lyrCount: $<HTMLSpanElement>("lyrCount"),
@@ -162,6 +167,15 @@ interface StrayTag {
 let generating = false;
 let timer: number | undefined;
 let hasKey = false;
+/** The Create screen's engine. Flash (local) unless the user picked MiniMax. */
+let engine: Engine = "flash";
+/** Flash's service answers and its models are loaded. */
+let flashReady = false;
+const FLASH_LIMIT = 4096;
+const FLASH_TAGS = [
+  "[Intro]", "[Verse 1]", "[Verse 2]", "[Pre-Chorus]", "[Chorus]", "[Post-Chorus]", "[Bridge]",
+  "[Breakdown]", "[Instrumental Break]", "[Guitar Solo]", "[Interlude]", "[Final Chorus]", "[Outro]",
+];
 let takes: Take[] = [];
 let currentDir: string | null = null;
 
@@ -284,12 +298,18 @@ const escapeHtml = (s: string) =>
 /// known to swallow native confirm/alert silently — no dialog, no error, the
 /// call just resolves as cancelled — which is indistinguishable from a user
 /// declining. `bodyHtml` is trusted; callers escape their own interpolation.
-function confirmInApp(title: string, bodyHtml: string, confirmLabel: string): Promise<boolean> {
+function confirmInApp(
+  title: string,
+  bodyHtml: string,
+  confirmLabel: string,
+  read?: (root: HTMLElement) => void,
+  wide = false,
+): Promise<boolean> {
   return new Promise((resolve) => {
     const scrim = document.createElement("div");
     scrim.className = "scrim is-on";
     scrim.innerHTML = `
-      <div class="modal" role="alertdialog" aria-modal="true">
+      <div class="modal${wide ? " wide" : ""}" role="alertdialog" aria-modal="true">
         <div class="modal-head"><h2>${escapeHtml(title)}</h2></div>
         <div class="modal-body">${bodyHtml}</div>
         <div class="modal-foot">
@@ -302,6 +322,7 @@ function confirmInApp(title: string, bodyHtml: string, confirmLabel: string): Pr
     document.body.appendChild(scrim);
 
     const finish = (ok: boolean) => {
+      if (ok && read) read(scrim);
       document.removeEventListener("keydown", onKey);
       scrim.remove();
       resolve(ok);
@@ -321,6 +342,11 @@ function confirmInApp(title: string, bodyHtml: string, confirmLabel: string): Pr
 // -------------------------------------------------------------- the form
 
 function autogrow(el: HTMLTextAreaElement, min = 0) {
+  // A hidden field measures as zero: leave it at its natural size until shown.
+  if (!el.offsetParent) {
+    el.style.height = "";
+    return;
+  }
   el.style.height = "auto";
   el.style.height = `${Math.max(el.scrollHeight, min)}px`;
 }
@@ -328,6 +354,16 @@ function autogrow(el: HTMLTextAreaElement, min = 0) {
 function counts() {
   const cap = [...els.caption.value].length;
   const lyr = [...els.lyrics.value].length;
+
+  if (engine === "flash") {
+    const used = cap + lyr;
+    els.capCount.textContent = `style + lyrics ${used.toLocaleString()} / ${FLASH_LIMIT.toLocaleString()}`;
+    els.capCount.classList.toggle("over", used > FLASH_LIMIT);
+    els.lyrCount.textContent = "";
+    els.lyrCount.classList.remove("over");
+    refreshGenerate();
+    return;
+  }
 
   els.capCount.textContent = `${cap.toLocaleString()} / ${CAPTION_MAX.toLocaleString()}`;
   els.lyrCount.textContent = `${lyr.toLocaleString()} / ${LYRICS_MAX.toLocaleString()}`;
@@ -345,6 +381,19 @@ function refreshGenerate() {
   if (generating) return;
   const cap = [...els.caption.value].length;
   const lyr = [...els.lyrics.value].length;
+  if (engine === "flash") {
+    const n = Number(fl.batch.value) || 1;
+    els.genBtn.textContent = n === 1 ? "Generate" : `Generate ${n} takes`;
+    els.genBtn.disabled = !flashReady || cap === 0 || cap + lyr > FLASH_LIMIT;
+    els.genBtn.title = !flashReady
+      ? "ACE-Music Flash isn't ready yet"
+      : cap === 0
+        ? "Describe the style first"
+        : "";
+    return;
+  }
+  els.genBtn.textContent = "Generate";
+  els.genBtn.title = "";
   const tooLong = cap > CAPTION_MAX || lyr > LYRICS_MAX;
   const needsCaption = cap === 0;
   const needsLyrics = !instrumental() && els.lyrics.value.trim() === "";
@@ -358,9 +407,14 @@ els.swInst.addEventListener("click", () => {
   const on = !instrumental();
   els.swInst.setAttribute("aria-pressed", String(on));
   els.lyricsLabel.textContent = on ? "Structure" : "Lyrics";
-  els.lengthHint.textContent = on
-    ? "sections set the length — words are ignored"
-    : "sections set the length";
+  els.lengthHint.textContent =
+    engine === "flash"
+      ? on
+        ? "tags shape the song — sung lines are dropped"
+        : "tags with notes shape each section"
+      : on
+        ? "sections set the length — words are ignored"
+        : "sections set the length";
   els.lyrics.placeholder = on
     ? "[Intro]\n[Build Up]\n[Inst]\n[Solo]\n[Outro]"
     : "[Verse]\nOne line per line. Section tags above insert at the cursor.";
@@ -371,7 +425,7 @@ els.swInst.addEventListener("click", () => {
 // (§3.5), so the bar stays visible whether or not the take has vocals. The
 // list comes from Rust so there is one copy, not two that can drift.
 async function buildTagBar() {
-  const tags = await invoke<string[]>("structure_tags");
+  const tags = engine === "flash" ? FLASH_TAGS : await invoke<string[]>("structure_tags");
   els.tags.innerHTML = "";
 
   for (const tag of tags) {
@@ -403,6 +457,10 @@ let lintTimer: number | undefined;
 /// brackets is sung aloud — including [Verse 1] — and the response gives no
 /// hint that it happened, so it has to be caught before sending.
 async function lintLyrics() {
+  if (engine === "flash") {
+    renderFlashLint(flashLint(els.lyrics.value));
+    return;
+  }
   try {
     strays = await invoke<StrayTag[]>("lint_lyrics", { lyrics: els.lyrics.value });
   } catch {
@@ -588,8 +646,7 @@ els.resetFolderBtn.addEventListener("click", async () => {
 async function refreshKeyStatus() {
   const status = (await invoke<KeyStatus>("key_status")) ?? { minimax: false };
   hasKey = status.minimax;
-  els.keyPill.dataset.state = hasKey ? "set" : "unset";
-  els.keyPillText.textContent = hasKey ? "Key in Keychain" : "No API key";
+  paintPill();
   refreshGenerate();
 }
 
@@ -714,6 +771,12 @@ function renderHistory() {
       <div class="hi-foot">
         <div class="stars" role="group" aria-label="Rating"></div>
         <div class="hi-acts">
+          ${
+            isFlashTake(t)
+              ? `<button class="mini flash" data-act="retake" title="Keep the start, write the rest again">Retake</button>
+                 <button class="mini flash" data-act="rerender" title="Load every setting, seed included">Settings</button>`
+              : ""
+          }
           <button class="mini" data-act="reveal">Reveal</button>
           <button class="mini danger" data-act="delete">Delete</button>
         </div>
@@ -735,6 +798,14 @@ function renderHistory() {
       stars.appendChild(b);
     }
 
+    row.querySelector('[data-act="retake"]')?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void retake(t);
+    });
+    row.querySelector('[data-act="rerender"]')?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void loadExactSettings(t);
+    });
     row.querySelector('[data-act="reveal"]')!.addEventListener("click", (e) => {
       e.stopPropagation();
       void invoke("reveal", { path: t.audio_path });
@@ -745,7 +816,9 @@ function renderHistory() {
     });
     row.addEventListener("click", () => {
       play(t);
-      void loadTakeIntoEditor(t);
+      // Local covers have no Compose form to restore: their recipe is the
+      // preset, the style and the reference recording in run.json.
+      if (!isLocalTake(t)) void loadTakeIntoEditor(t);
     });
 
     list.appendChild(row);
@@ -999,6 +1072,7 @@ function setGenerating(on: boolean) {
     stopTimer();
     refreshGenerate();
   }
+  refreshCoverGenerate();
 }
 
 function showTake(result: TakeResult) {
@@ -1044,6 +1118,10 @@ function showFailure(f: Failure) {
 
 async function generate() {
   if (generating) return;
+  if (engine === "flash") {
+    await generateFlash();
+    return;
+  }
 
   // Last gate before three minutes and a rate-limit slot. A writer may want a
   // bracketed line sung, so this asks rather than blocks.
@@ -1102,8 +1180,12 @@ const typing = () => {
 };
 
 document.addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !els.genBtn.disabled) {
-    void generate();
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    if (activeTab === "cover") {
+      if (!cover.genBtn.disabled) void generateCover();
+    } else if (!els.genBtn.disabled) {
+      void generate();
+    }
     return;
   }
   if (e.key === "Escape" && els.scrim.classList.contains("is-on")) {
@@ -1125,9 +1207,1306 @@ document.addEventListener("keydown", (e) => {
   }
 });
 
+// ------------------------------------------------------------ cover tab
+// SPEC §6.2: covers of the user's own recordings, rendered locally by YuE2.
+
+interface CoverPreset {
+  id: string;
+  name: string;
+  description: string;
+  engine: string;
+  plan: "melody" | "harmony";
+  style: string;
+  seed: number;
+}
+
+interface EngineStatus {
+  ok: boolean;
+  root: string;
+  missing: string[];
+}
+
+const cover = {
+  tabCompose: $<HTMLButtonElement>("tabCompose"),
+  tabCover: $<HTMLButtonElement>("tabCover"),
+  composePane: $<HTMLElement>("composePane"),
+  pane: $<HTMLElement>("coverPane"),
+  title: $<HTMLInputElement>("coverTitle"),
+  source: $<HTMLSpanElement>("coverSource"),
+  pick: $<HTMLButtonElement>("coverPick"),
+  preset: $<HTMLSelectElement>("coverPreset"),
+  presetDesc: $<HTMLParagraphElement>("coverPresetDesc"),
+  style: $<HTMLTextAreaElement>("coverStyle"),
+  styleReset: $<HTMLButtonElement>("coverStyleReset"),
+  seed: $<HTMLInputElement>("coverSeed"),
+  rights: $<HTMLInputElement>("coverRights"),
+  genBtn: $<HTMLButtonElement>("coverGenBtn"),
+  genPanel: $<HTMLDivElement>("coverGenPanel"),
+  stage: $<HTMLElement>("coverStage"),
+  cancelBtn: $<HTMLButtonElement>("coverCancelBtn"),
+  elapsed: $<HTMLSpanElement>("coverElapsed"),
+  engineLine: $<HTMLSpanElement>("engineLine"),
+  engineHelp: $<HTMLDivElement>("engineHelp"),
+};
+
+let activeTab: "compose" | "cover" = "compose";
+let presets: CoverPreset[] = [];
+let sourcePath: string | null = null;
+let engineOk = false;
+let coverTimer: number | undefined;
+
+/** YuE2 covers have no Create form to restore: their recipe is the preset. */
+function isLocalTake(t: Take): boolean {
+  return t.model.startsWith("yue2");
+}
+
+function isFlashTake(t: Take): boolean {
+  return t.model.startsWith("ace-music");
+}
+
+function showTab(tab: "compose" | "cover") {
+  activeTab = tab;
+  const onCover = tab === "cover";
+  cover.tabCompose.classList.toggle("is-on", !onCover);
+  cover.tabCover.classList.toggle("is-on", onCover);
+  cover.tabCompose.setAttribute("aria-selected", String(!onCover));
+  cover.tabCover.setAttribute("aria-selected", String(onCover));
+  cover.composePane.hidden = onCover;
+  cover.pane.hidden = !onCover;
+  if (onCover) {
+    void refreshEngine();
+    // Sized while hidden, it would have collapsed to nothing.
+    autogrow(cover.style);
+  } else {
+    autogrow(els.caption);
+    autogrow(els.lyrics, 208);
+  }
+}
+
+function currentPreset(): CoverPreset | undefined {
+  return presets.find((p) => p.id === cover.preset.value);
+}
+
+function applyPreset(resetStyle: boolean) {
+  const p = currentPreset();
+  if (!p) return;
+  cover.presetDesc.textContent = p.description;
+  if (resetStyle || !cover.style.value.trim()) cover.style.value = p.style;
+  if (resetStyle || !cover.seed.value) cover.seed.value = String(p.seed);
+  autogrow(cover.style);
+  paintCoverEngine();
+  void refreshEngine();
+}
+
+function refreshCoverGenerate() {
+  const ready = isFlashPreset(currentPreset()) ? flashReady : engineOk;
+  cover.genBtn.disabled = generating || !ready || !sourcePath || !cover.rights.checked;
+  cover.genBtn.textContent = generating
+    ? "Working…"
+    : isFlashPreset(currentPreset())
+      ? `Generate ${cv.batch.value === "1" ? "cover" : `${cv.batch.value} covers`}`
+      : "Generate cover";
+  cover.genBtn.title = !ready
+    ? isFlashPreset(currentPreset())
+      ? "ACE-Music Flash isn't ready yet"
+      : "The local engine isn't installed"
+    : !sourcePath
+      ? "Choose a recording first"
+      : !cover.rights.checked
+        ? "Confirm you hold the rights to the recording"
+        : "";
+}
+
+async function refreshEngine() {
+  if (isFlashPreset(currentPreset())) {
+    paintCoverEngine();
+    refreshCoverGenerate();
+    return;
+  }
+  try {
+    const st = await invoke<EngineStatus>("engine_status");
+    engineOk = st.ok;
+    cover.engineLine.textContent = st.ok ? "YuE2 · local" : "Local engine not found";
+    cover.engineLine.title = st.root;
+    cover.engineHelp.hidden = st.ok;
+    if (!st.ok) {
+      cover.engineHelp.innerHTML = `<strong>The local YuE2 engine isn't installed.</strong>
+        <p>Looked in <code>${escapeHtml(st.root)}</code>. Missing:</p>
+        <ul>${st.missing.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul>
+        <p>Install it with <code>experiments/local-covers/setup.sh</code> from the repository,
+        or point the app at the folder where it is installed.</p>
+        <div class="row">
+          <button class="btn" type="button" data-act="pick">Choose engines folder…</button>
+          <button class="btn" type="button" data-act="reset">Use the default</button>
+          <button class="btn" type="button" data-act="check">Check again</button>
+        </div>`;
+      cover.engineHelp.querySelector('[data-act="pick"]')!.addEventListener("click", () =>
+        void setEngines(true));
+      cover.engineHelp.querySelector('[data-act="reset"]')!.addEventListener("click", () =>
+        void setEngines(false));
+      cover.engineHelp.querySelector('[data-act="check"]')!.addEventListener("click", () =>
+        void refreshEngine());
+    }
+  } catch (e) {
+    engineOk = false;
+    cover.engineLine.textContent = String(e);
+  }
+  refreshCoverGenerate();
+}
+
+async function setEngines(pick: boolean) {
+  try {
+    await invoke<EngineStatus>("set_engines_root", { pick });
+  } catch (e) {
+    notice("error", escapeHtml(String(e)));
+  }
+  await refreshEngine();
+}
+
+async function loadPresets() {
+  presets = await invoke<CoverPreset[]>("cover_presets");
+  cover.preset.innerHTML = presets
+    .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
+    .join("");
+  applyPreset(true);
+}
+
+function setCoverGenerating(on: boolean) {
+  generating = on;
+  cover.genPanel.classList.toggle("is-on", on);
+  if (on) {
+    cover.stage.textContent = "Starting";
+    let seconds = 0;
+    cover.elapsed.textContent = "00:00";
+    coverTimer = window.setInterval(() => {
+      seconds += 1;
+      cover.elapsed.textContent =
+        `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+    }, 1000);
+  } else if (coverTimer !== undefined) {
+    window.clearInterval(coverTimer);
+    coverTimer = undefined;
+  }
+  refreshCoverGenerate();
+  refreshGenerate();
+}
+
+async function generateCover() {
+  if (generating || !sourcePath) return;
+  const p = currentPreset();
+  if (!p) return;
+  if (isFlashPreset(p)) {
+    await generateFlashCover();
+    return;
+  }
+  clearNotices();
+  setCoverGenerating(true);
+  const seed = Number.parseInt(cover.seed.value, 10);
+  try {
+    const result = await invoke<TakeResult>("cover_generate", {
+      req: {
+        title: cover.title.value.trim() || baseName(sourcePath),
+        source: sourcePath,
+        preset: p.id,
+        style: cover.style.value,
+        seed: Number.isFinite(seed) && seed >= 0 ? seed : null,
+        rights_confirmed: cover.rights.checked,
+      },
+    });
+    showTake(result);
+    await refreshHistory();
+    const fresh = takes.find((t) => t.dir === result.dir);
+    if (fresh) cue(fresh);
+  } catch (e) {
+    showFailure(toFailure(e));
+  } finally {
+    setCoverGenerating(false);
+  }
+}
+
+function baseName(path: string): string {
+  const name = path.split(/[\\/]/).pop() ?? path;
+  return name.replace(/\.[^.]+$/, "");
+}
+
+cover.tabCompose.addEventListener("click", () => showTab("compose"));
+cover.tabCover.addEventListener("click", () => showTab("cover"));
+cover.pick.addEventListener("click", async () => {
+  const path = await invoke<string | null>("pick_source_audio");
+  if (!path) return;
+  sourcePath = path;
+  transcript = null;
+  paintCoverEngine();
+  cover.source.textContent = path;
+  cover.source.title = path;
+  if (!cover.title.value.trim()) cover.title.value = `${baseName(path)} (cover)`;
+  refreshCoverGenerate();
+});
+cover.preset.addEventListener("change", () => applyPreset(true));
+cover.styleReset.addEventListener("click", () => applyPreset(true));
+cover.style.addEventListener("input", () => autogrow(cover.style));
+cover.rights.addEventListener("change", refreshCoverGenerate);
+cover.genBtn.addEventListener("click", () => void generateCover());
+cover.cancelBtn.addEventListener("click", () => void invoke("cancel"));
+void listen<{ stage: string; label: string }>("cover-progress", (e) => {
+  cover.stage.textContent = e.payload.label;
+});
+
+// ---------------------------------------------------------- Flash (local)
+// SPEC §6.5: ACE-Music V1 Flash, the default engine. Every call goes through
+// Rust; the webview never reaches the local service itself.
+
+interface FlashStatus {
+  installed: boolean;
+  bin: string;
+  running: boolean;
+  url: string | null;
+  readiness: string | null;
+  busy: boolean;
+  queued: number;
+  sampling_defaults: Record<string, Record<string, number>> | null;
+  started_here: boolean;
+}
+
+interface JobUpdate {
+  id: string;
+  title: string;
+  kind: string;
+  status: string;
+  label: string;
+  progress: number;
+  audio_secs: number;
+  duration: number;
+  seed: number | null;
+  bpm: number | null;
+  keyscale: string | null;
+  timesignature: number | null;
+  elapsed: number;
+  warning: string | null;
+  error: string | null;
+  take: Take | null;
+}
+
+interface Started {
+  ids: string[];
+  options: Record<string, unknown> | null;
+}
+
+interface Transcription {
+  abc: string;
+  duration: number;
+  sha256: string;
+  source: string;
+  warnings: unknown;
+  secs: number;
+}
+
+const fl = {
+  seg: $<HTMLDivElement>("engineSeg"),
+  batch: $<HTMLSelectElement>("optBatch"),
+  advanced: $<HTMLDetailsElement>("advanced"),
+  advSummary: $<HTMLSpanElement>("advSummary"),
+  advReset: $<HTMLButtonElement>("advReset"),
+  duration: $<HTMLInputElement>("optDuration"),
+  durationAuto: $<HTMLInputElement>("optDurationAuto"),
+  bpm: $<HTMLInputElement>("optBpm"),
+  key: $<HTMLSelectElement>("optKey"),
+  timesig: $<HTMLSelectElement>("optTimesig"),
+  seed: $<HTMLInputElement>("optSeed"),
+  seedDice: $<HTMLButtonElement>("optSeedDice"),
+  abc: $<HTMLSelectElement>("optAbc"),
+  sliders: $<HTMLDivElement>("sliders"),
+  sampTable: $<HTMLTableElement>("sampTable"),
+  sampler: $<HTMLSelectElement>("optSampler"),
+  steps: $<HTMLInputElement>("optSteps"),
+  cfg: $<HTMLInputElement>("optCfg"),
+  redo: $<HTMLInputElement>("optRedo"),
+  scoreBatch: $<HTMLInputElement>("optScoreBatch"),
+  concurrency: $<HTMLSelectElement>("optConcurrency"),
+  examplesBtn: $<HTMLButtonElement>("examplesBtn"),
+  promptsBtn: $<HTMLButtonElement>("promptsBtn"),
+  savePromptBtn: $<HTMLButtonElement>("savePromptBtn"),
+  queue: $<HTMLDivElement>("queue"),
+  queueList: $<HTMLDivElement>("queueList"),
+  queueCount: $<HTMLSpanElement>("queueCount"),
+  queueClear: $<HTMLButtonElement>("queueClear"),
+  flashLine: $<HTMLSpanElement>("flashLine"),
+  flashStartBtn: $<HTMLButtonElement>("flashStartBtn"),
+  flashStopBtn: $<HTMLButtonElement>("flashStopBtn"),
+};
+
+/** Flash's documented defaults, used until the service reports its own. */
+let samplingDefaults: Record<string, Record<string, number>> = {
+  plan: { temperature: 1.0, top_k: 30, top_p: 0.9, penalty: 1.0, window: 0 },
+  abc: { temperature: 0.7, top_k: 30, top_p: 0.9, penalty: 1.005, window: 100 },
+  music: { temperature: 1.0, top_k: 100, top_p: 0.95, penalty: 1.2, window: 50 },
+};
+const STAGES = ["plan", "abc", "music"] as const;
+const STAGE_NAMES: Record<string, string> = { plan: "Plan", abc: "Score", music: "Music" };
+const SAMP_FIELDS = ["temperature", "top_k", "top_p", "penalty", "window"] as const;
+/** The jazz takes Dexter rated excellent: Flash's recipe, three minutes long. */
+const DEFAULT_DURATION = 180;
+const ADV_KEY = "musicmaxxer.flash.advanced";
+const DIT_KEY = "musicmaxxer.flash.ditDefaults";
+let flashStatus: FlashStatus | null = null;
+let flashStarting = false;
+
+const KEYS = (() => {
+  const major = ["C", "D♭", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"];
+  const minor = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "G♯", "A", "B♭", "B"];
+  return [...major.map((k) => `${k} major`), ...minor.map((k) => `${k} minor`)];
+})();
+
+// ---- engine
+
+function applyEngine(next: Engine) {
+  engine = next;
+  document.body.dataset.engine = next;
+  for (const b of fl.seg.querySelectorAll<HTMLButtonElement>("button")) {
+    b.setAttribute("aria-checked", String(b.dataset.engine === next));
+  }
+  for (const r of document.querySelectorAll<HTMLInputElement>('input[name="engine"]')) {
+    r.checked = r.value === next;
+  }
+  els.captionLabel.textContent = next === "flash" ? "Style" : "Caption";
+  els.caption.placeholder =
+    next === "flash"
+      ? "Genre, mood, instruments, voice, tempo… e.g. Warm late-night jazz trio, brushed drums, upright bass, 120 BPM"
+      : "Genre, tempo, key, mood, vocal character, arrangement…";
+  strays = [];
+  els.strayWarn.hidden = true;
+  // The instrumental switch's hint text depends on the engine.
+  const inst = instrumental();
+  els.lengthHint.textContent =
+    next === "flash"
+      ? inst
+        ? "tags shape the song — sung lines are dropped"
+        : "tags with notes shape each section"
+      : inst
+        ? "sections set the length — words are ignored"
+        : "sections set the length";
+  void buildTagBar();
+  void lintLyrics();
+  counts();
+  paintPill();
+}
+
+async function setEngine(next: Engine) {
+  try {
+    await invoke<SettingsPayload>("set_engine", { engine: next });
+  } catch (e) {
+    notice("error", escapeHtml(String(e)));
+  }
+  applyEngine(next);
+  if (next === "flash" && !flashReady) void bootFlash();
+  if (next === "minimax" && !hasKey) openSettings("Enter your MiniMax API key to use MiniMax.");
+}
+
+function paintPill() {
+  if (engine === "minimax") {
+    els.keyPill.dataset.state = hasKey ? "set" : "unset";
+    els.keyPillText.textContent = hasKey ? "MiniMax · key in Keychain" : "MiniMax · no API key";
+    els.keyPill.title = "";
+    return;
+  }
+  const st = flashStatus;
+  let text = "Flash · checking…";
+  if (flashStarting) text = "Flash · starting…";
+  else if (st && !st.installed && !st.running) text = "Flash · not installed";
+  else if (st && !st.running) text = "Flash · off (click to start)";
+  else if (st && st.readiness === "ready")
+    text = st.busy ? `Flash · rendering${st.queued ? ` (+${st.queued})` : ""}` : "Flash · ready";
+  else if (st) text = `Flash · ${st.readiness ?? "loading"}…`;
+  els.keyPill.dataset.state = flashReady ? "set" : "unset";
+  els.keyPillText.textContent = text;
+  els.keyPill.title = st?.url ?? st?.bin ?? "";
+  fl.flashLine.textContent = text.replace(" (click to start)", "");
+  fl.flashStartBtn.disabled = Boolean(st?.running) || flashStarting;
+  fl.flashStopBtn.disabled = !st?.running;
+}
+
+async function refreshFlash(): Promise<FlashStatus | null> {
+  try {
+    flashStatus = await invoke<FlashStatus>("flash_status");
+  } catch {
+    flashStatus = null;
+  }
+  const was = flashReady;
+  flashReady = Boolean(flashStatus?.running && flashStatus.readiness === "ready");
+  if (flashStatus?.sampling_defaults) {
+    samplingDefaults = flashStatus.sampling_defaults;
+    paintSamplingPlaceholders();
+  }
+  paintPill();
+  if (was !== flashReady) {
+    refreshGenerate();
+    refreshCoverGenerate();
+  }
+  return flashStatus;
+}
+
+/** Find the service, start it if needed, and wait for its models. */
+async function bootFlash() {
+  const st = await refreshFlash();
+  if (!st) return;
+  if (!st.installed && !st.running) {
+    notice(
+      "error",
+      `<strong>ACE-Music Flash isn't installed.</strong> MusicMaxxer looked for
+       <code>${escapeHtml(st.bin)}</code>. Install it with
+       <code>curl -fsSL https://acemusic.ai/install.sh | sh</code> (see the Flash README), or switch
+       Create to MiniMax.`,
+    );
+    return;
+  }
+  if (!st.running) await startFlash();
+  await waitForFlash();
+}
+
+async function startFlash() {
+  if (flashStarting) return;
+  flashStarting = true;
+  paintPill();
+  try {
+    await invoke<FlashStatus>("flash_start");
+  } catch (e) {
+    showFailure(toFailure(e));
+  } finally {
+    flashStarting = false;
+  }
+  await refreshFlash();
+}
+
+async function waitForFlash() {
+  for (let i = 0; i < 120 && engine === "flash"; i++) {
+    const st = await refreshFlash();
+    if (!st?.running || st.readiness === "ready" || st.readiness === "failed") break;
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+}
+
+fl.seg.addEventListener("click", (e) => {
+  const b = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-engine]");
+  if (b && b.dataset.engine !== engine) void setEngine(b.dataset.engine as Engine);
+});
+for (const r of document.querySelectorAll<HTMLInputElement>('input[name="engine"]')) {
+  r.addEventListener("change", () => {
+    if (r.checked) void setEngine(r.value as Engine);
+  });
+}
+els.keyPill.addEventListener("click", () => {
+  if (engine === "flash" && flashStatus && !flashStatus.running && flashStatus.installed) {
+    void startFlash().then(waitForFlash);
+  } else if (engine === "minimax") {
+    openSettings();
+  }
+});
+fl.flashStartBtn.addEventListener("click", () => void startFlash().then(waitForFlash));
+fl.flashStopBtn.addEventListener("click", async () => {
+  try {
+    await invoke("flash_stop");
+  } catch (e) {
+    showFailure(toFailure(e));
+  }
+  await new Promise((r) => setTimeout(r, 800));
+  await refreshFlash();
+});
+// Notice a service that stopped or started outside the app.
+window.setInterval(() => {
+  if (engine === "flash" || flashStatus?.running) void refreshFlash();
+}, 15000);
+
+// ---- lyric checker
+
+interface LintIssue {
+  line: number;
+  message: string;
+}
+
+/** Flash's lyric conventions (docs/PROMPTING.md), checked locally on every edit. */
+function flashLint(text: string): LintIssue[] {
+  const out: LintIssue[] = [];
+  const verses: number[] = [];
+  text.split("\n").forEach((raw, i) => {
+    const line = raw.trim();
+    const n = i + 1;
+    if (/[{}]/.test(line)) {
+      out.push({
+        line: n,
+        message:
+          "Curly braces aren't supported. Use [Section - notes] for direction or (words) for backing vocals.",
+      });
+    }
+    const opens = (line.match(/\[/g) ?? []).length;
+    const closes = (line.match(/\]/g) ?? []).length;
+    if (opens !== closes) out.push({ line: n, message: "Unbalanced square brackets." });
+    const po = (line.match(/\(/g) ?? []).length;
+    const pc = (line.match(/\)/g) ?? []).length;
+    if (po !== pc) out.push({ line: n, message: "Unbalanced parentheses." });
+    if (/^\[[^\]]*\]\s*\S/.test(line) && !/^\[[^\]]*\]\s*$/.test(line)) {
+      out.push({ line: n, message: "Put the sung line under the tag, not on the same line." });
+    }
+    if (/^\[\s*verse\s*(-[^\]]*)?\]$/i.test(line)) verses.push(n);
+  });
+  if (verses.length > 1) {
+    out.push({
+      line: verses[1]!,
+      message: "Number repeated verses ([Verse 1], [Verse 2]) so each one is sung as written.",
+    });
+  }
+  return out;
+}
+
+function renderFlashLint(issues: LintIssue[]) {
+  if (!issues.length) {
+    els.strayWarn.innerHTML = "";
+    els.strayWarn.hidden = true;
+    return;
+  }
+  els.strayWarn.hidden = false;
+  els.strayWarn.innerHTML = `
+    <div class="notice warn">
+      <strong>${issues.length} ${issues.length === 1 ? "thing" : "things"} Flash may not read the way you mean.</strong>
+      <ul>${issues
+        .map((i) => `<li>line ${i.line}: ${escapeHtml(i.message)}</li>`)
+        .join("")}</ul>
+    </div>`;
+}
+
+// ---- Advanced panel
+
+function buildAdvanced() {
+  fl.key.innerHTML =
+    '<option value="">auto</option>' +
+    KEYS.map((k) => `<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`).join("");
+
+  fl.sampTable.innerHTML =
+    `<tr><th></th>${SAMP_FIELDS.map((f) => `<th>${f.replace("_", " ")}</th>`).join("")}</tr>` +
+    STAGES.map(
+      (st) =>
+        `<tr><td>${STAGE_NAMES[st]}</td>${SAMP_FIELDS.map(
+          (f) =>
+            `<td><input class="input" id="samp-${st}-${f}" type="number" step="${
+              f === "top_k" || f === "window" ? 1 : 0.005
+            }" min="0" /></td>`,
+        ).join("")}</tr>`,
+    ).join("");
+
+  const sliders: [string, string, string, string, number, number, number][] = [
+    ["Creativity", "music temperature", "music", "temperature", 0.5, 1.5, 0.01],
+    ["Strangeness", "music top-k", "music", "top_k", 10, 400, 5],
+    ["Variety", "music repetition penalty", "music", "penalty", 1.0, 1.5, 0.01],
+    ["Score freedom", "score temperature", "abc", "temperature", 0.3, 1.2, 0.01],
+    ["Structure surprise", "plan temperature", "plan", "temperature", 0.5, 1.5, 0.01],
+  ];
+  fl.sliders.innerHTML = sliders
+    .map(
+      ([name, what, st, f, min, max, step]) => `
+      <label class="slider" title="Double-click to reset to the default">
+        <span class="what">${name}<small>${what}</small></span>
+        <input type="range" data-cell="samp-${st}-${f}" min="${min}" max="${max}" step="${step}" />
+        <span class="val" data-val="samp-${st}-${f}"></span>
+      </label>`,
+    )
+    .join("");
+  for (const r of fl.sliders.querySelectorAll<HTMLInputElement>('input[type="range"]')) {
+    const cell = $<HTMLInputElement>(r.dataset.cell!);
+    r.addEventListener("input", () => {
+      cell.value = r.value;
+      syncSlider(cell.id);
+      saveAdvanced();
+    });
+    r.addEventListener("dblclick", () => {
+      cell.value = "";
+      syncSlider(cell.id);
+      saveAdvanced();
+    });
+  }
+  for (const input of fl.sampTable.querySelectorAll<HTMLInputElement>("input")) {
+    input.addEventListener("input", () => {
+      syncSlider(input.id);
+      saveAdvanced();
+    });
+  }
+  for (const el of [
+    fl.duration, fl.durationAuto, fl.bpm, fl.key, fl.timesig, fl.seed, fl.abc, fl.sampler,
+    fl.steps, fl.cfg, fl.redo, fl.scoreBatch, fl.concurrency, fl.batch,
+  ]) {
+    el.addEventListener("input", saveAdvanced);
+    el.addEventListener("change", saveAdvanced);
+  }
+  fl.durationAuto.addEventListener("change", () => {
+    fl.duration.disabled = fl.durationAuto.checked;
+  });
+  fl.batch.addEventListener("change", refreshGenerate);
+  fl.seedDice.addEventListener("click", () => {
+    fl.seed.value = String(Math.floor(Math.random() * 2 ** 31));
+    saveAdvanced();
+  });
+  fl.advReset.addEventListener("click", (e) => {
+    e.preventDefault();
+    resetAdvanced();
+  });
+  paintSamplingPlaceholders();
+  paintDitPlaceholders();
+}
+
+function defaultFor(cellId: string): number | undefined {
+  const [, st, f] = cellId.split("-");
+  return samplingDefaults[st!]?.[f!];
+}
+
+function paintSamplingPlaceholders() {
+  for (const st of STAGES) {
+    for (const f of SAMP_FIELDS) {
+      const el = document.getElementById(`samp-${st}-${f}`) as HTMLInputElement | null;
+      const d = samplingDefaults[st]?.[f];
+      if (el && d !== undefined) el.placeholder = String(d);
+      if (el) syncSlider(el.id);
+    }
+  }
+}
+
+function syncSlider(cellId: string) {
+  const r = fl.sliders.querySelector<HTMLInputElement>(`input[data-cell="${cellId}"]`);
+  const v = fl.sliders.querySelector<HTMLSpanElement>(`[data-val="${cellId}"]`);
+  if (!r || !v) return;
+  const cell = document.getElementById(cellId) as HTMLInputElement;
+  const set = cell.value.trim() !== "";
+  const value = set ? Number(cell.value) : (defaultFor(cellId) ?? Number(r.min));
+  r.value = String(value);
+  v.textContent = String(Number(value.toFixed(3)));
+  v.classList.toggle("is-default", !set);
+}
+
+function paintDitPlaceholders() {
+  let d: Record<string, unknown> = {};
+  try {
+    d = JSON.parse(localStorage.getItem(DIT_KEY) ?? "{}");
+  } catch {}
+  fl.steps.placeholder = d.steps !== undefined ? String(d.steps) : "default";
+  fl.cfg.placeholder = d.cfg_scale !== undefined ? String(d.cfg_scale) : "default";
+  fl.redo.placeholder = d.redo !== undefined ? String(d.redo) : "default";
+  fl.scoreBatch.placeholder = d.score_batch !== undefined ? String(d.score_batch) : "default";
+  const sampler = fl.sampler.querySelector<HTMLOptionElement>('option[value=""]');
+  if (sampler) sampler.textContent = d.sampler ? `default (${d.sampler})` : "default";
+}
+
+/** Flash fills in every default in its reply: remember the DiT ones as hints. */
+function learnDefaults(options: Record<string, unknown> | null) {
+  if (!options) return;
+  const keep: Record<string, unknown> = {};
+  for (const k of ["steps", "cfg_scale", "sampler", "redo", "score_batch"]) {
+    if (options[k] !== undefined && options[k] !== null) keep[k] = options[k];
+  }
+  // Only from requests that left them unset, so a custom value isn't taken as a default.
+  if (!fl.steps.value && !fl.cfg.value && !fl.sampler.value && !fl.redo.value && !fl.scoreBatch.value) {
+    localStorage.setItem(DIT_KEY, JSON.stringify(keep));
+    paintDitPlaceholders();
+  }
+}
+
+const num = (el: HTMLInputElement): number | undefined => {
+  const v = el.value.trim();
+  if (v === "") return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
+};
+
+/** The request options the Advanced panel describes. Blank means Flash's default. */
+function collectOptions(): Record<string, unknown> {
+  const o: Record<string, unknown> = {};
+  if (!fl.durationAuto.checked) o.duration = num(fl.duration) ?? DEFAULT_DURATION;
+  const bpm = num(fl.bpm);
+  if (bpm !== undefined) o.bpm = bpm;
+  if (fl.key.value) o.keyscale = fl.key.value;
+  if (fl.timesig.value) o.timesignature = Number(fl.timesig.value);
+  const seed = num(fl.seed);
+  if (seed !== undefined) o.seed = Math.trunc(seed);
+  if (fl.abc.value) o.abc = fl.abc.value === "true";
+  o.batch = Number(fl.batch.value) || 1;
+  o.concurrency = Number(fl.concurrency.value) || 1;
+  const sampling: Record<string, Record<string, number>> = {};
+  for (const st of STAGES) {
+    for (const f of SAMP_FIELDS) {
+      const v = num($<HTMLInputElement>(`samp-${st}-${f}`));
+      if (v !== undefined) (sampling[st] ??= {})[f] = v;
+    }
+  }
+  if (Object.keys(sampling).length) o.sampling = sampling;
+  if (fl.sampler.value) o.sampler = fl.sampler.value;
+  const steps = num(fl.steps);
+  if (steps !== undefined) o.steps = Math.trunc(steps);
+  const cfg = num(fl.cfg);
+  if (cfg !== undefined) o.cfg_scale = cfg;
+  const redo = num(fl.redo);
+  if (redo !== undefined) o.redo = Math.trunc(redo);
+  const sb = num(fl.scoreBatch);
+  if (sb !== undefined) o.score_batch = Math.trunc(sb);
+  return o;
+}
+
+const ADV_FIELDS = (): (HTMLInputElement | HTMLSelectElement)[] => [
+  fl.duration, fl.bpm, fl.key, fl.timesig, fl.seed, fl.abc, fl.sampler, fl.steps, fl.cfg,
+  fl.redo, fl.scoreBatch, fl.concurrency, fl.batch,
+  ...fl.sampTable.querySelectorAll<HTMLInputElement>("input"),
+];
+
+function saveAdvanced() {
+  const state: Record<string, string | boolean> = { durationAuto: fl.durationAuto.checked };
+  for (const el of ADV_FIELDS()) state[el.id] = el.value;
+  localStorage.setItem(ADV_KEY, JSON.stringify(state));
+  paintAdvSummary();
+}
+
+function restoreAdvanced() {
+  let state: Record<string, string | boolean> = {};
+  try {
+    state = JSON.parse(localStorage.getItem(ADV_KEY) ?? "{}");
+  } catch {}
+  for (const el of ADV_FIELDS()) {
+    const v = state[el.id];
+    if (typeof v === "string") el.value = v;
+  }
+  if (!fl.duration.value) fl.duration.value = String(DEFAULT_DURATION);
+  fl.durationAuto.checked = state.durationAuto === true;
+  fl.duration.disabled = fl.durationAuto.checked;
+  for (const st of STAGES) for (const f of SAMP_FIELDS) syncSlider(`samp-${st}-${f}`);
+  paintAdvSummary();
+}
+
+function resetAdvanced() {
+  const batch = fl.batch.value;
+  for (const el of ADV_FIELDS()) el.value = "";
+  fl.batch.value = batch;
+  fl.concurrency.value = "1";
+  fl.duration.value = String(DEFAULT_DURATION);
+  fl.durationAuto.checked = false;
+  fl.duration.disabled = false;
+  for (const st of STAGES) for (const f of SAMP_FIELDS) syncSlider(`samp-${st}-${f}`);
+  saveAdvanced();
+}
+
+function paintAdvSummary() {
+  const o = collectOptions();
+  const bits = [o.duration ? mmss(Number(o.duration)) : "auto length"];
+  if (o.bpm) bits.push(`${o.bpm} BPM`);
+  if (o.keyscale) bits.push(String(o.keyscale));
+  bits.push(o.seed !== undefined ? `seed ${o.seed}` : "random seed");
+  const custom =
+    (o.sampling ? Object.values(o.sampling as object).reduce((n, s) => n + Object.keys(s).length, 0) : 0) +
+    ["sampler", "steps", "cfg_scale", "redo", "score_batch"].filter((k) => o[k] !== undefined).length;
+  if (custom) bits.push(`${custom} custom`);
+  fl.advSummary.textContent = bits.join(" · ");
+}
+
+// ---- generate, queue
+
+const jobs = new Map<string, JobUpdate>();
+let historyTimer: number | undefined;
+
+async function generateFlash() {
+  const title = els.title.value.trim() || "Untitled";
+  clearNotices();
+  try {
+    const started = await invoke<Started>("flash_generate", {
+      req: {
+        title,
+        caption: els.caption.value,
+        lyrics: els.lyrics.value,
+        instrumental: instrumental(),
+        options: collectOptions(),
+      },
+    });
+    learnDefaults(started.options);
+    for (const id of started.ids) addJob(id, title, "create");
+    markClean();
+    loadedTakeDir = null;
+  } catch (e) {
+    showFailure(toFailure(e));
+  }
+}
+
+function addJob(id: string, title: string, kind: string) {
+  if (!jobs.has(id)) {
+    jobs.set(id, {
+      id, title, kind, status: "queued", label: "Sent", progress: 0, audio_secs: 0, duration: 0,
+      seed: null, bpm: null, keyscale: null, timesignature: null, elapsed: 0, warning: null,
+      error: null, take: null,
+    });
+  }
+  renderQueue();
+}
+
+void listen<JobUpdate>("flash-job", (e) => {
+  const u = e.payload;
+  const before = jobs.get(u.id);
+  jobs.set(u.id, u);
+  renderQueue();
+  if (u.take && !before?.take) {
+    if (historyTimer !== undefined) window.clearTimeout(historyTimer);
+    historyTimer = window.setTimeout(async () => {
+      await refreshHistory();
+      // The first finished take is cued, never auto-played.
+      if (audio.paused && u.take && !currentDir?.startsWith("preview:")) {
+        const fresh = takes.find((t) => t.dir === u.take!.dir);
+        if (fresh && !currentDir) cue(fresh);
+      }
+    }, 300);
+  }
+});
+
+const ACTIVE = new Set(["queued", "created", "running", "pausing", "paused"]);
+
+function renderQueue() {
+  const list = [...jobs.values()];
+  fl.queue.hidden = list.length === 0;
+  fl.queueCount.textContent = String(list.filter((j) => ACTIVE.has(j.status)).length);
+  fl.queueList.innerHTML = "";
+  for (const j of list) {
+    const row = document.createElement("div");
+    const failed = j.status === "failed" || Boolean(j.error);
+    row.className = `job${failed ? " is-failed" : ""}${currentDir === `preview:${j.id}` ? " is-current" : ""}`;
+    const meta = [
+      j.seed !== null ? `seed ${j.seed}` : null,
+      j.bpm ? `${Math.round(j.bpm)} BPM` : null,
+      j.keyscale,
+      j.timesignature ? `${j.timesignature}/4` : null,
+      j.duration ? `${mmss(j.audio_secs)} / ${mmss(j.duration)}` : j.audio_secs ? mmss(j.audio_secs) : null,
+      j.kind !== "create" ? j.kind : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    row.innerHTML = `
+      <div class="job-row1"><span class="t">${escapeHtml(j.title)}${
+        j.take ? ` <span class="s">take ${j.take.take}</span>` : ""
+      }</span><span class="s">${escapeHtml(j.label)}</span></div>
+      <div class="job-meta">${escapeHtml(j.error ?? meta)}</div>
+      ${ACTIVE.has(j.status) ? `<div class="bar"><i style="width:${Math.round(j.progress * 100)}%"></i></div>` : ""}
+      <div class="job-acts"></div>`;
+    const acts = row.querySelector(".job-acts")!;
+    const btn = (label: string, fn: () => void, cls = "mini") => {
+      const b = document.createElement("button");
+      b.className = cls;
+      b.type = "button";
+      b.textContent = label;
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        fn();
+      });
+      acts.appendChild(b);
+    };
+    if (ACTIVE.has(j.status)) {
+      if (j.audio_secs > 0) btn("Listen so far", () => void listenPreview(j));
+      if (j.status === "paused") btn("Resume", () => void control(j, "resume"));
+      else if (j.status === "running") btn("Pause", () => void control(j, "pause"));
+      btn("Stop & keep", () => void control(j, "stop"));
+      btn("Discard", () => void control(j, "discard"), "mini danger");
+    } else if (j.take) {
+      const take = j.take;
+      btn("Play", () => {
+        const t = takes.find((x) => x.dir === take.dir) ?? take;
+        play(t);
+      });
+      btn("Retake", () => void retake(take));
+    }
+    fl.queueList.appendChild(row);
+  }
+}
+
+fl.queueClear.addEventListener("click", () => {
+  for (const [id, j] of jobs) if (!ACTIVE.has(j.status)) jobs.delete(id);
+  renderQueue();
+});
+
+async function control(j: JobUpdate, action: string) {
+  try {
+    await invoke("flash_control", { id: j.id, action });
+  } catch (e) {
+    showFailure(toFailure(e));
+  }
+}
+
+/** Play what a running take has rendered so far, picking up where playback was. */
+async function listenPreview(j: JobUpdate) {
+  const same = currentDir === `preview:${j.id}`;
+  const at = same ? audio.currentTime : 0;
+  const wasPlaying = same && !audio.paused;
+  if (same && wasPlaying && j.audio_secs - at > 20) {
+    // Plenty still buffered: a refresh would only interrupt the listening.
+    return;
+  }
+  try {
+    const [path, secs] = await invoke<[string, number]>("flash_preview", { id: j.id });
+    currentDir = `preview:${j.id}`;
+    audio.src = convertFileSrc(path);
+    els.playName.textContent = `${j.title} — rendering, ${mmss(secs)} so far`;
+    els.playDur.textContent = mmss(secs);
+    els.player.classList.add("is-on");
+    audio.addEventListener(
+      "loadedmetadata",
+      () => {
+        audio.currentTime = Math.min(at, Math.max(0, secs - 1));
+      },
+      { once: true },
+    );
+    await audio.play().catch(() => undefined);
+    renderQueue();
+    renderHistory();
+  } catch (e) {
+    showFailure(toFailure(e));
+  }
+}
+
+async function retake(t: Take) {
+  const at =
+    currentDir === t.dir && Number.isFinite(audio.currentTime) && audio.currentTime > 1
+      ? Math.floor(audio.currentTime)
+      : 30;
+  let seconds = at;
+  let seed: number | null = null;
+  const ok = await confirmInApp(
+    "Retake",
+    `<p>Keeps the start of <strong>${escapeHtml(t.title)}</strong> (take ${t.take}) and writes the rest
+       again as a new take. The original stays.</p>
+     <div class="adv-grid">
+       <label class="opt">Keep the first (seconds)
+         <input class="input" id="retakeSecs" type="number" min="0" step="1" value="${at}" /></label>
+       <label class="opt">Seed
+         <input class="input" id="retakeSeed" type="number" min="0" step="1" placeholder="random" /></label>
+     </div>`,
+    "Retake",
+    (root) => {
+      seconds = Number((root.querySelector("#retakeSecs") as HTMLInputElement).value) || 0;
+      const s = (root.querySelector("#retakeSeed") as HTMLInputElement).value.trim();
+      seed = s === "" ? null : Math.trunc(Number(s));
+    },
+  );
+  if (!ok) return;
+  try {
+    const started = await invoke<Started>("flash_retake", { dir: t.dir, seconds, seed });
+    for (const id of started.ids) addJob(id, t.title, "retake");
+  } catch (e) {
+    showFailure(toFailure(e));
+  }
+}
+
+/** Load a Flash take's every setting, seed included, so Generate renders it again. */
+async function loadExactSettings(t: Take) {
+  try {
+    const r = await invoke<{
+      title: string;
+      caption: string;
+      lyrics: string;
+      instrumental: boolean;
+      request: Record<string, unknown>;
+    }>("take_request", { dir: t.dir });
+    const req = r.request ?? {};
+    const filled = (req.options as Record<string, unknown> | null) ?? {};
+    const pick = (k: string) => (req[k] !== undefined ? req[k] : filled[k]);
+
+    if (req.kind === "cover" && typeof req.score === "string") {
+      await loadCoverSettings(r.title, r.caption, req);
+      return;
+    }
+    showTab("compose");
+    if (engine !== "flash") await setEngine("flash");
+    els.title.value = r.title;
+    els.caption.value = r.caption;
+    els.lyrics.value = r.lyrics;
+    if (r.instrumental !== instrumental()) els.swInst.click();
+    els.caption.dispatchEvent(new Event("input"));
+    els.lyrics.dispatchEvent(new Event("input"));
+
+    const dur = req.duration;
+    fl.durationAuto.checked = dur === undefined;
+    fl.duration.disabled = fl.durationAuto.checked;
+    fl.duration.value = dur !== undefined ? String(dur) : String(DEFAULT_DURATION);
+    fl.bpm.value = req.bpm !== undefined ? String(req.bpm) : "";
+    fl.key.value = typeof req.keyscale === "string" ? req.keyscale : "";
+    fl.timesig.value = req.timesignature !== undefined ? String(req.timesignature) : "";
+    fl.seed.value = req.seed !== undefined && req.seed !== null ? String(req.seed) : "";
+    fl.abc.value = pick("abc") === undefined ? "" : String(pick("abc"));
+    fl.batch.value = "1";
+    const sampling = (pick("sampling") as Record<string, Record<string, number>> | undefined) ?? {};
+    for (const st of STAGES) {
+      for (const f of SAMP_FIELDS) {
+        const v = sampling[st]?.[f];
+        $<HTMLInputElement>(`samp-${st}-${f}`).value = v !== undefined ? String(v) : "";
+        syncSlider(`samp-${st}-${f}`);
+      }
+    }
+    const setNum = (el: HTMLInputElement, k: string) => {
+      const v = pick(k);
+      el.value = v !== undefined && v !== null ? String(v) : "";
+    };
+    setNum(fl.steps, "steps");
+    setNum(fl.cfg, "cfg_scale");
+    setNum(fl.redo, "redo");
+    setNum(fl.scoreBatch, "score_batch");
+    fl.sampler.value = typeof pick("sampler") === "string" ? String(pick("sampler")) : "";
+    fl.advanced.open = true;
+    saveAdvanced();
+    refreshGenerate();
+    markClean();
+    loadedTakeDir = t.dir;
+    notice(
+      "info",
+      `<strong>Loaded every setting from ${escapeHtml(t.title)}, take ${t.take}</strong>${
+        req.seed !== undefined ? `, seed ${escapeHtml(String(req.seed))}` : ""
+      }. Generate renders it again; change the seed for a variation.`,
+    );
+  } catch (e) {
+    notice("error", escapeHtml(String(e)));
+  }
+}
+
+// ---- prompts
+
+interface Example {
+  id?: string;
+  name?: string;
+  language?: string;
+  family?: string;
+  style?: string;
+  caption: string;
+  lyrics: string;
+}
+
+let examplesCache: Example[] | null = null;
+
+async function pickPrompt(kind: "examples" | "saved") {
+  let items: Example[] = [];
+  try {
+    if (kind === "examples") {
+      examplesCache ??= await invoke<Example[]>("flash_examples");
+      items = examplesCache ?? [];
+    } else {
+      const r = await invoke<{ prompts: Example[] }>("flash_prompts");
+      items = r.prompts ?? [];
+    }
+  } catch (e) {
+    showFailure(toFailure(e));
+    return;
+  }
+  if (!items.length) {
+    notice("info", kind === "saved" ? "No saved prompts yet. Save one with Save prompt." : "No examples.");
+    return;
+  }
+  let chosen: Example | null = null;
+  const body = `
+    <input class="search" id="exFilter" placeholder="Filter by style, language or words" />
+    <div class="examples-list" id="exList"></div>`;
+  const dialog = confirmInApp(
+    kind === "examples" ? "Flash examples" : "Saved prompts",
+    body,
+    "Use",
+    () => undefined,
+    true,
+  );
+  const list = document.getElementById("exList")!;
+  const filter = document.getElementById("exFilter") as HTMLInputElement;
+  const paint = () => {
+    const q = filter.value.trim().toLowerCase();
+    list.innerHTML = "";
+    for (const ex of items) {
+      const label = ex.name || [ex.family, ex.style, ex.language].filter(Boolean).join(" · ") || ex.id || "";
+      if (q && !`${label} ${ex.caption} ${ex.lyrics}`.toLowerCase().includes(q)) continue;
+      const b = document.createElement("button");
+      b.className = "example";
+      b.type = "button";
+      b.innerHTML = `${escapeHtml(label)}<small>${escapeHtml(ex.caption)}</small>`;
+      b.addEventListener("click", () => {
+        chosen = ex;
+        (document.getElementById("confirmYes") as HTMLButtonElement).click();
+      });
+      list.appendChild(b);
+    }
+  };
+  filter.addEventListener("input", paint);
+  paint();
+  filter.focus();
+  if (!(await dialog) || !chosen) return;
+  const ex = chosen as Example;
+  if (isDirty()) {
+    const ok = await confirmInApp(
+      "Replace the style and lyrics?",
+      "<p>The changes in the editor haven't been used to generate anything yet.</p>",
+      "Replace",
+    );
+    if (!ok) return;
+  }
+  els.caption.value = ex.caption;
+  els.lyrics.value = ex.lyrics ?? "";
+  const inst = !ex.lyrics || ex.lyrics.split("\n").every((l) => !l.trim() || /^\[.*\]$/.test(l.trim()));
+  if (inst !== instrumental()) els.swInst.click();
+  els.caption.dispatchEvent(new Event("input"));
+  els.lyrics.dispatchEvent(new Event("input"));
+}
+
+fl.examplesBtn.addEventListener("click", () => void pickPrompt("examples"));
+fl.promptsBtn.addEventListener("click", () => void pickPrompt("saved"));
+fl.savePromptBtn.addEventListener("click", async () => {
+  if (!els.caption.value.trim()) {
+    notice("info", "Write a style first.");
+    return;
+  }
+  try {
+    await invoke("flash_prompt", {
+      action: "save",
+      prompt: {
+        name: els.title.value.trim() || els.caption.value.trim().slice(0, 40),
+        caption: els.caption.value,
+        lyrics: els.lyrics.value,
+      },
+    });
+    notice("ok", "Prompt saved. It's under Saved… next to the style.");
+  } catch (e) {
+    showFailure(toFailure(e));
+  }
+});
+
+// ---- Flash covers
+
+let transcript: (Transcription & { plan: string }) | null = null;
+const cv = {
+  scoreBox: $<HTMLDetailsElement>("scoreBox"),
+  scoreInfo: $<HTMLSpanElement>("scoreInfo"),
+  scoreText: $<HTMLTextAreaElement>("scoreText"),
+  scoreRedo: $<HTMLButtonElement>("scoreRedo"),
+  batch: $<HTMLSelectElement>("coverBatch"),
+  note: $<HTMLParagraphElement>("coverGenNote"),
+};
+
+function isFlashPreset(p: CoverPreset | undefined): boolean {
+  return p?.engine === "flash";
+}
+
+function paintCoverEngine() {
+  const p = currentPreset();
+  const flash = isFlashPreset(p);
+  cover.pane.dataset.engine = flash ? "flash" : "yue2";
+  $<HTMLSpanElement>("coverStyleHint").textContent = flash
+    ? "Flash reads it as written, so keep “instrumental, no vocals” in it"
+    : "instrumental · no vocals is added for you";
+  cv.note.textContent = flash
+    ? "Runs on this computer: SheetSage2 transcribes the recording once (a few minutes), then Flash plays the score in the new style, about 15 s per take. Takes appear on the right."
+    : "Runs on this computer: transcription, then YuE2. About 3 to 6 minutes for a one-minute recording on an M5 Max, longer the first time.";
+  if (flash) {
+    cover.engineLine.textContent = flashReady ? "Flash · local" : "Flash isn't ready";
+    cover.engineHelp.hidden = true;
+  }
+  const matches = transcript && transcript.source === sourcePath && transcript.plan === p?.plan;
+  cv.scoreBox.hidden = !(flash && matches);
+}
+
+async function transcribe(): Promise<boolean> {
+  const p = currentPreset();
+  if (!p || !sourcePath) return false;
+  setCoverGenerating(true);
+  cover.stage.textContent = "Transcribing the recording (SheetSage2)";
+  try {
+    const t = await invoke<Transcription>("cover_transcribe", { source: sourcePath, plan: p.plan });
+    transcript = { ...t, plan: p.plan };
+    cv.scoreText.value = t.abc;
+    cv.scoreInfo.textContent = `${mmss(t.duration)} · ${p.plan === "harmony" ? "melody + chords" : "melody"} · transcribed in ${Math.round(t.secs)} s`;
+    cv.scoreBox.hidden = false;
+    return true;
+  } catch (e) {
+    showFailure(toFailure(e));
+    return false;
+  } finally {
+    setCoverGenerating(false);
+    paintCoverEngine();
+  }
+}
+
+async function generateFlashCover() {
+  const p = currentPreset();
+  if (!p || !sourcePath) return;
+  clearNotices();
+  const fresh = transcript && transcript.source === sourcePath && transcript.plan === p.plan;
+  if (!fresh && !(await transcribe())) return;
+  const t = transcript!;
+  const seed = Number.parseInt(cover.seed.value, 10);
+  const options: Record<string, unknown> = collectOptions();
+  for (const k of ["duration", "bpm", "keyscale", "timesignature", "abc", "seed"]) delete options[k];
+  options.duration = Math.max(5, Math.round(t.duration));
+  options.batch = Number(cv.batch.value) || 1;
+  if (Number.isFinite(seed) && seed >= 0) options.seed = seed;
+  const title = cover.title.value.trim() || `${baseName(sourcePath)} (cover)`;
+  try {
+    const started = await invoke<Started>("flash_generate", {
+      req: {
+        title,
+        caption: cover.style.value.trim() || p.style,
+        lyrics: "",
+        instrumental: true,
+        options,
+        score: cv.scoreText.value,
+        cover: { source: sourcePath, sha256: t.sha256, rights_confirmed: cover.rights.checked, plan: p.plan },
+      },
+    });
+    for (const id of started.ids) addJob(id, title, "cover");
+    notice(
+      "ok",
+      `<strong>${started.ids.length} ${started.ids.length === 1 ? "take" : "takes"} queued.</strong> They render on the right; each is saved to the library when it finishes.`,
+    );
+  } catch (e) {
+    showFailure(toFailure(e));
+  }
+}
+
+/** A Flash cover take's settings: style, seed, recording and the score it followed. */
+async function loadCoverSettings(title: string, caption: string, req: Record<string, unknown>) {
+  showTab("cover");
+  const c = (req.cover as Record<string, unknown> | undefined) ?? {};
+  const plan = c.score_from === "melody" ? "melody" : "harmony";
+  const preset = presets.find((p) => p.engine === "flash" && p.plan === plan);
+  if (preset) {
+    cover.preset.value = preset.id;
+    applyPreset(false);
+  }
+  cover.title.value = title;
+  cover.style.value = caption;
+  autogrow(cover.style);
+  if (req.seed !== undefined) cover.seed.value = String(req.seed);
+  cv.batch.value = "1";
+  if (typeof c.reference_path === "string") {
+    sourcePath = c.reference_path;
+    cover.source.textContent = sourcePath;
+    cover.source.title = sourcePath;
+  }
+  transcript = {
+    abc: String(req.score),
+    duration: Number(req.duration ?? 0),
+    sha256: String(c.reference_sha256 ?? ""),
+    source: sourcePath ?? "",
+    warnings: null,
+    secs: 0,
+    plan,
+  };
+  cv.scoreText.value = String(req.score);
+  cv.scoreInfo.textContent = "from the take";
+  paintCoverEngine();
+  cv.scoreBox.open = true;
+  refreshCoverGenerate();
+  notice("info", "<strong>Loaded the cover's style, seed and score.</strong> Tick the rights box to generate it again.");
+}
+
+cv.batch.addEventListener("change", refreshCoverGenerate);
+cv.scoreRedo.addEventListener("click", (e) => {
+  e.preventDefault();
+  transcript = null;
+  void transcribe();
+});
+
 // ------------------------------------------------------------------- boot
 
 applyAppearance(getAppearance());
+document.body.dataset.engine = engine;
+buildAdvanced();
+restoreAdvanced();
 autogrow(els.caption);
 autogrow(els.lyrics, 208);
 counts();
@@ -1140,19 +2519,21 @@ paintSeek(0);
 // out of it, so this is sequential rather than a second fire-and-forget.
 void buildModelSelect().then(async () => {
   try {
-    applySettingsPayload(await invoke<SettingsPayload>("get_settings"));
+    const payload = await invoke<SettingsPayload>("get_settings");
+    applySettingsPayload(payload);
+    applyEngine(payload.engine ?? "flash");
   } catch (e) {
     notice("error", escapeHtml(String(e)));
   }
-});
-// First launch, or the key was cleared and never replaced: open Settings
-// with the field already focused rather than leaving Generate silently
-// disabled for someone who has no idea why.
-void refreshKeyStatus().then(() => {
-  if (!hasKey) openSettings("Enter your MiniMax API key to get started.");
+  // MiniMax without a key: open Settings with the field focused rather than
+  // leaving Generate silently disabled. Flash needs no key.
+  await refreshKeyStatus();
+  if (engine === "minimax" && !hasKey) openSettings("Enter your MiniMax API key to get started.");
+  if (engine === "flash") void bootFlash();
 });
 // Cue the newest take on launch, so the transport is there rather than hidden
 // until you happen to click a row.
 void refreshHistory().then(() => {
   if (takes[0]) cue(takes[0]);
 });
+void loadPresets().catch((e) => notice("error", escapeHtml(String(e))));

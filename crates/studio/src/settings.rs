@@ -28,6 +28,39 @@ pub struct Settings {
     /// `None` means "use the platform default" — see `Library::default_root`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub library_root: Option<PathBuf>,
+    /// Where the local engines (YuE2, SheetSage2) are installed. `None` means
+    /// `~/MusicMaxxer-LocalEngines`, the folder `experiments/local-covers/setup.sh`
+    /// installs into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engines_root: Option<PathBuf>,
+    /// Which engine Create uses. Defaults to the local ACE-Music V1 Flash
+    /// service; MiniMax is the optional cloud engine.
+    #[serde(default)]
+    pub engine: Engine,
+    /// The `acemusic` binary. `None` means `~/.local/bin/acemusic`, where its
+    /// installer puts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acemusic: Option<PathBuf>,
+}
+
+/// The engine behind the Create screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// ACE-Music V1 Flash, running on this computer.
+    #[default]
+    Flash,
+    /// MiniMax Music, in the cloud, with an API key.
+    Minimax,
+}
+
+impl Engine {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Engine::Flash => "flash",
+            Engine::Minimax => "minimax",
+        }
+    }
 }
 
 impl Default for Settings {
@@ -40,6 +73,9 @@ impl Default for Settings {
             sample_rate: SampleRate::Hz44100,
             bitrate: None,
             library_root: None,
+            engines_root: None,
+            engine: Engine::Flash,
+            acemusic: None,
         }
     }
 }
@@ -86,6 +122,24 @@ impl Settings {
         self.library_root
             .clone()
             .unwrap_or_else(crate::library::Library::default_root)
+    }
+
+    /// The local engines folder actually in effect.
+    pub fn effective_engines_root(&self) -> PathBuf {
+        self.engines_root.clone().unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("MusicMaxxer-LocalEngines")
+        })
+    }
+
+    /// The `acemusic` binary actually in effect.
+    pub fn effective_acemusic(&self) -> PathBuf {
+        self.acemusic.clone().unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".local/bin/acemusic")
+        })
     }
 
     /// Drops the bitrate when the format ignores it (SPEC §3.1: mp3 only),

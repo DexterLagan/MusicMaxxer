@@ -121,6 +121,11 @@ pub struct NewTake<'a> {
     pub sample_rate: u32,
     /// Only meaningful for mp3 (SPEC §3.1).
     pub bitrate: Option<u32>,
+    /// The AI disclosure for this take. `None` keeps the MiniMax wording, so
+    /// takes from a local engine can name the model that actually made them.
+    pub ai_note: Option<String>,
+    /// The reference recording, for covers (SPEC §6.2). Written to `song.md`.
+    pub cover: Option<crate::recipe::CoverRef>,
 }
 
 // ------------------------------------------------------------------- library
@@ -206,7 +211,7 @@ impl Library {
             audio_file: audio_file.clone(),
             duration_secs: take.duration_secs,
             bytes: take.audio.len() as u64,
-            generated_by_ai: ai_note(),
+            generated_by_ai: take.ai_note.unwrap_or_else(ai_note),
         };
 
         let json =
@@ -227,7 +232,7 @@ impl Library {
                 sample_rate: take.sample_rate,
                 bitrate: take.bitrate,
             },
-            cover: None,
+            cover: take.cover,
             caption: take.caption.to_owned(),
             lyrics: take.lyrics.to_owned(),
         };
@@ -365,6 +370,17 @@ impl Library {
         Err(LibraryError::Io(format!(
             "too many songs share the name {wanted}"
         )))
+    }
+
+    /// A take's `run.json`, for re-rendering or retaking it exactly. The take
+    /// dir is checked against the library root like everywhere else.
+    pub fn run_record(&self, take_dir: &str) -> Result<RunRecord, LibraryError> {
+        let dir = self.inside(take_dir)?;
+        let raw = std::fs::read_to_string(dir.join("run.json")).map_err(io)?;
+        serde_json::from_str(&raw).map_err(|e| LibraryError::Malformed {
+            what: "run.json".to_owned(),
+            why: e.to_string(),
+        })
     }
 
     /// A take's own settings, reconstructed from its immutable `run.json` —

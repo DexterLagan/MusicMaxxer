@@ -40,14 +40,22 @@
 
     <div class="body">
     <div class="pane-main">
+    <nav class="tabs" role="tablist">
+      <button class="tab is-on" id="tabCompose" role="tab" aria-selected="true">Create</button>
+      <button class="tab" id="tabCover" role="tab" aria-selected="false">Cover <span class="tab-tag">local</span></button>
+    </nav>
     <div class="scroller">
-    <main class="compose">
+    <main class="compose" id="composePane">
       <div class="titlefield">
         <input id="songTitle" class="songtitle" placeholder="Untitled song" maxlength="80"
                aria-label="Song title" />
       </div>
 
       <div class="row-top">
+        <div class="seg" id="engineSeg" role="radiogroup" aria-label="Engine">
+          <button type="button" data-engine="flash" role="radio">Flash <span class="tab-tag">local</span></button>
+          <button type="button" data-engine="minimax" role="radio">MiniMax <span class="tab-tag">cloud</span></button>
+        </div>
         <button class="switch" id="swInst" aria-pressed="false">
           <span class="track"></span>Instrumental
         </button>
@@ -55,7 +63,12 @@
 
       <section class="field">
         <div class="field-head">
-          <label for="caption">Caption</label>
+          <label for="caption" id="captionLabel">Caption</label>
+          <span class="flash-only prompt-tools">
+            <button class="mini" id="examplesBtn" type="button">Examples…</button>
+            <button class="mini" id="promptsBtn" type="button">Saved…</button>
+            <button class="mini" id="savePromptBtn" type="button">Save prompt</button>
+          </span>
           <span class="count" id="capCount">0 / 2,000</span>
         </div>
         <textarea id="caption" rows="3"
@@ -72,12 +85,92 @@
         <textarea id="lyrics" wrap="off"
                   placeholder="[Verse]&#10;One line per line. Section tags above insert at the cursor."></textarea>
         <div id="strayWarn" hidden></div>
+        <p class="flash-only lyric-help">
+          <code>[Verse]</code> starts a section; add notes after a dash:
+          <code>[Chorus - big drums, double-tracked vocals]</code>. A tag with no lines under it
+          is an instrumental passage. <code>(oh-oh)</code> is a backing vocal or ad-lib.
+          Curly braces aren't supported.
+        </p>
       </section>
+
+      <details class="field advanced flash-only" id="advanced">
+        <summary>Advanced <span class="hint" id="advSummary"></span>
+          <button class="mini" id="advReset" type="button">Reset to defaults</button></summary>
+
+        <div class="adv-group">
+          <div class="adv-title">Song</div>
+          <div class="adv-grid">
+            <label class="opt">Duration (s)
+              <input class="input" id="optDuration" type="number" min="5" max="600" step="1" /></label>
+            <label class="opt check"><input type="checkbox" id="optDurationAuto" /> Let the model decide</label>
+            <label class="opt">BPM
+              <input class="input" id="optBpm" type="number" min="30" max="300" step="1" placeholder="auto" /></label>
+            <label class="opt">Key
+              <select class="select" id="optKey"></select></label>
+            <label class="opt">Beats per bar
+              <select class="select" id="optTimesig">
+                <option value="">auto</option><option value="2">2</option><option value="3">3</option>
+                <option value="4">4</option><option value="6">6</option>
+              </select></label>
+            <label class="opt">Seed
+              <span class="seed-row"><input class="input" id="optSeed" type="number" min="0" step="1" placeholder="random" />
+              <button class="mini" id="optSeedDice" type="button" title="Pick a seed">🎲</button></span></label>
+            <label class="opt">Write a score first
+              <select class="select" id="optAbc">
+                <option value="">default</option><option value="true">yes</option>
+                <option value="false">no</option>
+              </select></label>
+          </div>
+        </div>
+
+        <div class="adv-group">
+          <div class="adv-title">Character</div>
+          <div class="sliders" id="sliders"></div>
+        </div>
+
+        <details class="adv-group sub">
+          <summary class="adv-title">Sampling per stage</summary>
+          <p class="hint">Blank uses Flash's default, shown in grey. Plan writes tempo, key and
+            structure; Score writes the notes when "Write a score first" is on; Music writes the
+            sound.</p>
+          <table class="samp" id="sampTable"></table>
+        </details>
+
+        <div class="adv-group">
+          <div class="adv-title">Rendering</div>
+          <div class="adv-grid">
+            <label class="opt">Sampler
+              <select class="select" id="optSampler">
+                <option value="">default</option><option value="ab3">ab3</option>
+                <option value="euler16">euler16</option>
+              </select></label>
+            <label class="opt">Steps
+              <input class="input" id="optSteps" type="number" min="1" max="200" step="1" /></label>
+            <label class="opt">CFG scale
+              <input class="input" id="optCfg" type="number" min="0" max="20" step="0.1" /></label>
+            <label class="opt">Seam redo
+              <input class="input" id="optRedo" type="number" min="0" step="1" /></label>
+            <label class="opt">Score batch (bars)
+              <input class="input" id="optScoreBatch" type="number" min="1" step="1" /></label>
+            <label class="opt">Takes at once
+              <select class="select" id="optConcurrency">
+                <option value="1">1</option><option value="2">2</option>
+                <option value="3">3</option><option value="4">4</option>
+              </select></label>
+          </div>
+        </div>
+      </details>
 
       <div class="actions">
         <button class="btn-accent" id="genBtn">Generate</button>
+        <label class="opt takes flash-only">Takes
+          <select class="select" id="optBatch">
+            <option>1</option><option>2</option><option>3</option><option selected>4</option>
+            <option>5</option><option>6</option><option>7</option><option>8</option>
+          </select></label>
         <span class="kbd">⌘ ↵</span>
-        <span class="kbd right" id="outputSummary"></span>
+        <span class="kbd right minimax-only" id="outputSummary"></span>
+        <span class="kbd right flash-only">Flash · 48 kHz FLAC · on this computer</span>
       </div>
 
       <div class="gen" id="genPanel">
@@ -90,9 +183,79 @@
           report. Observed so far: 44 s to 106 s, unrelated to how long the take is.</p>
         <div class="bar"><i></i></div>
       </div>
-
-      <div id="notices"></div>
     </main>
+
+    <main class="compose" id="coverPane" hidden>
+      <div class="titlefield">
+        <input id="coverTitle" class="songtitle" placeholder="Untitled cover" maxlength="80"
+               aria-label="Cover title" />
+      </div>
+
+      <section class="field">
+        <div class="field-head"><label>Recording</label>
+          <span class="hint">WAV, MP3, FLAC, AIFF · the whole track is used</span></div>
+        <div class="folder-row">
+          <span class="folder-path" id="coverSource">No recording chosen</span>
+          <button class="btn" id="coverPick" type="button">Choose…</button>
+        </div>
+      </section>
+
+      <section class="field">
+        <div class="field-head"><label for="coverPreset">Preset</label></div>
+        <select class="select" id="coverPreset"></select>
+        <p class="preset-desc" id="coverPresetDesc"></p>
+      </section>
+
+      <section class="field">
+        <div class="field-head">
+          <label for="coverStyle">Style</label>
+          <span class="hint" id="coverStyleHint">instrumental · no vocals is added for you</span>
+          <button class="mini" id="coverStyleReset" type="button">Reset to preset</button>
+        </div>
+        <textarea id="coverStyle" rows="3"></textarea>
+      </section>
+
+      <details class="field score-box" id="scoreBox" hidden>
+        <summary>Score <span class="hint" id="scoreInfo"></span>
+          <button class="mini" id="scoreRedo" type="button">Transcribe again</button></summary>
+        <p class="hint">SheetSage2's transcription, in ABC. Flash plays exactly this, so you can
+          fix a wrong note or chord here before generating.</p>
+        <textarea id="scoreText" rows="10" spellcheck="false" wrap="off"></textarea>
+      </details>
+
+      <section class="field cover-opts">
+        <label class="opt">Seed
+          <input class="input seed" id="coverSeed" type="number" min="0" step="1" /></label>
+        <label class="opt flash-cover-only">Takes
+          <select class="select" id="coverBatch">
+            <option>1</option><option>2</option><option>3</option><option selected>4</option>
+            <option>6</option><option>8</option>
+          </select></label>
+        <label class="opt check"><input type="checkbox" id="coverRights" />
+          I hold the rights to this recording</label>
+      </section>
+
+      <div class="actions">
+        <button class="btn-accent" id="coverGenBtn" disabled>Generate cover</button>
+        <span class="kbd">⌘ ↵</span>
+        <span class="kbd right" id="engineLine">Checking the local engine…</span>
+      </div>
+
+      <div class="gen" id="coverGenPanel">
+        <div class="gen-top">
+          <strong id="coverStage">Starting</strong>
+          <button class="btn danger" id="coverCancelBtn">Cancel</button>
+          <span class="elapsed" id="coverElapsed">00:00</span>
+        </div>
+        <p id="coverGenNote">Runs on this computer: transcription, then YuE2. About 3 to 6 minutes for a
+          one-minute recording on an M5 Max, longer the first time.</p>
+        <div class="bar"><i></i></div>
+      </div>
+
+      <div class="engine-help" id="engineHelp" hidden></div>
+    </main>
+
+      <div class="compose notices-wrap"><div id="notices"></div></div>
     </div>
 
       <div class="player" id="player">
@@ -115,6 +278,11 @@
     </div>
 
       <aside class="pane-hist">
+        <div class="queue" id="queue" hidden>
+          <div class="hist-title">Rendering <span class="n" id="queueCount">0</span>
+            <button class="mini" id="queueClear" type="button">Clear finished</button></div>
+          <div class="queue-list" id="queueList"></div>
+        </div>
         <div class="hist-head">
           <div class="hist-title">History <span class="n" id="histCount">0</span></div>
           <input class="search" id="histSearch" placeholder="Search titles, captions, lyrics" />
@@ -142,12 +310,23 @@
             this window. It is written here and never read back out.</p>
         </div>
         <div class="modal-body">
-          <div class="modal-section">MiniMax API key</div>
+          <div class="modal-section">Engine</div>
+          <div class="radiogroup" id="engineGroup">
+            <label class="radio"><input type="radio" name="engine" value="flash" /> ACE-Music Flash (on this computer)</label>
+            <label class="radio"><input type="radio" name="engine" value="minimax" /> MiniMax (cloud, needs a key)</label>
+          </div>
+          <div class="folder-row">
+            <span class="folder-path" id="flashLine">Flash: checking…</span>
+            <button class="btn" id="flashStartBtn" type="button">Start</button>
+            <button class="btn" id="flashStopBtn" type="button">Stop</button>
+          </div>
+
+          <div class="modal-section" style="margin-top: 4px">MiniMax API key</div>
           <input class="input" id="keyInput" type="password"
                  placeholder="paste your MiniMax API key" />
           <div id="keyWarn"></div>
 
-          <div class="modal-section" style="margin-top: 4px">Output</div>
+          <div class="modal-section" style="margin-top: 4px">MiniMax output</div>
           <div class="output-grid">
             <div class="output-field">
               <label for="modelSelect">Model</label>
