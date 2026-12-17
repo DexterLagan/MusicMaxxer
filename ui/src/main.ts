@@ -6,6 +6,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { fillScore } from "./score";
 
 // ------------------------------------------------------------------- types
 
@@ -1300,7 +1301,8 @@ function applyPreset(resetStyle: boolean) {
 
 function refreshCoverGenerate() {
   const ready = isFlashPreset(currentPreset()) ? flashReady : engineOk;
-  cover.genBtn.disabled = generating || !ready || !sourcePath || !cover.rights.checked;
+  const recording = document.getElementById("recBtn")?.classList.contains("is-on") ?? false;
+  cover.genBtn.disabled = generating || recording || !ready || !sourcePath || !cover.rights.checked;
   cover.genBtn.textContent = generating
     ? "Working…"
     : isFlashPreset(currentPreset())
@@ -1436,6 +1438,7 @@ cover.pick.addEventListener("click", async () => {
   if (!path) return;
   sourcePath = path;
   transcript = null;
+  await learnHum(path);
   paintCoverEngine();
   cover.source.textContent = path;
   cover.source.title = path;
@@ -2369,6 +2372,23 @@ fl.savePromptBtn.addEventListener("click", async () => {
 // ---- Flash covers
 
 let transcript: (Transcription & { plan: string }) | null = null;
+
+interface HumInfo {
+  bpm: number;
+  beats: number;
+}
+
+/** Recordings made here, by path, with the tempo they were hummed to. */
+const hums = new Map<string, HumInfo>();
+
+async function learnHum(path: string) {
+  if (hums.has(path)) return;
+  try {
+    const info = await invoke<HumInfo | null>("recording_info", { source: path });
+    if (info) hums.set(path, info);
+  } catch {}
+}
+
 const cv = {
   scoreBox: $<HTMLDetailsElement>("scoreBox"),
   scoreInfo: $<HTMLSpanElement>("scoreInfo"),
@@ -2376,7 +2396,49 @@ const cv = {
   scoreRedo: $<HTMLButtonElement>("scoreRedo"),
   batch: $<HTMLSelectElement>("coverBatch"),
   note: $<HTMLParagraphElement>("coverGenNote"),
+  length: $<HTMLInputElement>("coverLength"),
+  freedom: $<HTMLInputElement>("coverFreedom"),
+  freedomVal: $<HTMLSpanElement>("coverFreedomVal"),
 };
+
+/** Whether the score on hand belongs to the current recording and preset. A
+ * hum's score is the same whatever the preset's plan. */
+function transcriptFits(): boolean {
+  if (!transcript || transcript.source !== sourcePath) return false;
+  return transcript.plan === "hum" || transcript.plan === currentPreset()?.plan;
+}
+
+// ---- Freedom: Flash's music temperature, the one knob on how loosely a
+// cover plays its score. Flash has no audio-strength setting.
+
+let freedomTouched = false;
+
+function freedomDefault(): number {
+  return samplingDefaults.music?.temperature ?? 1.0;
+}
+
+function freedomValue(): number | undefined {
+  return freedomTouched ? Number(cv.freedom.value) : undefined;
+}
+
+function setFreedom(v: number | undefined) {
+  freedomTouched = v !== undefined;
+  cv.freedom.value = String(v ?? freedomDefault());
+  paintFreedom();
+}
+
+function paintFreedom() {
+  const v = Number(cv.freedom.value);
+  cv.freedomVal.textContent = freedomTouched ? v.toFixed(2) : `${v.toFixed(2)} (default)`;
+  cv.freedomVal.title = freedomTouched ? "" : "Flash's default";
+}
+
+cv.freedom.addEventListener("input", () => {
+  freedomTouched = true;
+  paintFreedom();
+});
+cv.freedom.addEventListener("dblclick", () => setFreedom(undefined));
+setFreedom(undefined);
 
 function isFlashPreset(p: CoverPreset | undefined): boolean {
   return p?.engine === "flash";
@@ -2390,26 +2452,37 @@ function paintCoverEngine() {
     ? "Flash reads it as written, so keep “instrumental, no vocals” in it"
     : "instrumental · no vocals is added for you";
   cv.note.textContent = flash
-    ? "Runs on this computer: SheetSage2 transcribes the recording once (a few minutes), then Flash plays the score in the new style, about 15 s per take. Takes appear on the right."
+    ? sourcePath && hums.has(sourcePath)
+      ? "Runs on this computer: Basic Pitch writes down the hummed notes (under a minute), then Flash plays them in the new style, about 15 s per take. Takes appear on the right."
+      : "Runs on this computer: SheetSage2 transcribes the recording once (a few minutes), then Flash plays the score in the new style, about 15 s per take. Takes appear on the right."
     : "Runs on this computer: transcription, then YuE2. About 3 to 6 minutes for a one-minute recording on an M5 Max, longer the first time.";
   if (flash) {
     cover.engineLine.textContent = flashReady ? "Flash · local" : "Flash isn't ready";
     cover.engineHelp.hidden = true;
   }
-  const matches = transcript && transcript.source === sourcePath && transcript.plan === p?.plan;
-  cv.scoreBox.hidden = !(flash && matches);
+  cv.scoreBox.hidden = !(flash && transcriptFits());
 }
 
 async function transcribe(): Promise<boolean> {
   const p = currentPreset();
   if (!p || !sourcePath) return false;
   setCoverGenerating(true);
-  cover.stage.textContent = "Transcribing the recording (SheetSage2)";
+  const hum = hums.get(sourcePath);
+  cover.stage.textContent = hum
+    ? "Finding the hummed notes (Basic Pitch)"
+    : "Transcribing the recording (SheetSage2)";
   try {
-    const t = await invoke<Transcription>("cover_transcribe", { source: sourcePath, plan: p.plan });
-    transcript = { ...t, plan: p.plan };
+    const t = hum
+      ? await invoke<Transcription>("hum_transcribe", { source: sourcePath, bpm: hum.bpm, beats: hum.beats })
+      : await invoke<Transcription>("cover_transcribe", { source: sourcePath, plan: p.plan });
+    transcript = { ...t, plan: hum ? "hum" : p.plan };
     cv.scoreText.value = t.abc;
-    cv.scoreInfo.textContent = `${mmss(t.duration)} · ${p.plan === "harmony" ? "melody + chords" : "melody"} · transcribed in ${Math.round(t.secs)} s`;
+    if (hum) {
+      const w = (t.warnings ?? {}) as { notes?: number; key?: string; bars?: number };
+      cv.scoreInfo.textContent = `${mmss(t.duration)} · ${w.bars ?? "?"} bars at ${hum.bpm} BPM · ${w.notes ?? "?"} notes · key ${w.key ?? "?"}`;
+    } else {
+      cv.scoreInfo.textContent = `${mmss(t.duration)} · ${p.plan === "harmony" ? "melody + chords" : "melody"} · transcribed in ${Math.round(t.secs)} s`;
+    }
     cv.scoreBox.hidden = false;
     return true;
   } catch (e) {
@@ -2425,15 +2498,26 @@ async function generateFlashCover() {
   const p = currentPreset();
   if (!p || !sourcePath) return;
   clearNotices();
-  const fresh = transcript && transcript.source === sourcePath && transcript.plan === p.plan;
-  if (!fresh && !(await transcribe())) return;
+  if (!transcriptFits() && !(await transcribe())) return;
   const t = transcript!;
   const seed = Number.parseInt(cover.seed.value, 10);
   const options: Record<string, unknown> = collectOptions();
   for (const k of ["duration", "bpm", "keyscale", "timesignature", "abc", "seed"]) delete options[k];
-  options.duration = Math.max(5, Math.round(t.duration));
+  // Length: the recording's, or the one asked for. A longer track repeats the
+  // score whole, so the melody carries on instead of Flash running out of it.
+  const length = Math.max(5, Math.round(t.duration));
+  const asked = num(cv.length);
+  const target = asked !== undefined ? Math.min(600, Math.max(5, Math.round(asked))) : length;
+  const filled = fillScore(cv.scoreText.value, length, target);
+  options.duration = target;
   options.batch = Number(cv.batch.value) || 1;
   if (Number.isFinite(seed) && seed >= 0) options.seed = seed;
+  const freedom = freedomValue();
+  if (freedom !== undefined) {
+    const sampling = (options.sampling ?? {}) as Record<string, Record<string, number>>;
+    sampling.music = { ...(sampling.music ?? {}), temperature: freedom };
+    options.sampling = sampling;
+  }
   const title = cover.title.value.trim() || `${baseName(sourcePath)} (cover)`;
   try {
     const started = await invoke<Started>("flash_generate", {
@@ -2443,14 +2527,21 @@ async function generateFlashCover() {
         lyrics: "",
         instrumental: true,
         options,
-        score: cv.scoreText.value,
-        cover: { source: sourcePath, sha256: t.sha256, rights_confirmed: cover.rights.checked, plan: p.plan },
+        score: filled.abc,
+        cover: {
+          source: sourcePath,
+          sha256: t.sha256,
+          rights_confirmed: cover.rights.checked,
+          plan: t.plan === "hum" ? "hum" : p.plan,
+        },
       },
     });
     for (const id of started.ids) addJob(id, title, "cover");
+    const repeated =
+      filled.repeats > 1 ? ` The melody repeats ${filled.repeats} times to fill ${mmss(target)}.` : "";
     notice(
       "ok",
-      `<strong>${started.ids.length} ${started.ids.length === 1 ? "take" : "takes"} queued.</strong> They render on the right; each is saved to the library when it finishes.`,
+      `<strong>${started.ids.length} ${started.ids.length === 1 ? "take" : "takes"} queued.</strong> They render on the right; each is saved to the library when it finishes.${repeated}`,
     );
   } catch (e) {
     showFailure(toFailure(e));
@@ -2461,7 +2552,7 @@ async function generateFlashCover() {
 async function loadCoverSettings(title: string, caption: string, req: Record<string, unknown>) {
   showTab("cover");
   const c = (req.cover as Record<string, unknown> | undefined) ?? {};
-  const plan = c.score_from === "melody" ? "melody" : "harmony";
+  const plan = c.score_from === "harmony" ? "harmony" : "melody";
   const preset = presets.find((p) => p.engine === "flash" && p.plan === plan);
   if (preset) {
     cover.preset.value = preset.id;
@@ -2476,7 +2567,11 @@ async function loadCoverSettings(title: string, caption: string, req: Record<str
     sourcePath = c.reference_path;
     cover.source.textContent = sourcePath;
     cover.source.title = sourcePath;
+    await learnHum(sourcePath);
   }
+  cv.length.value = "";
+  const music = (req.sampling as Record<string, Record<string, number>> | undefined)?.music;
+  setFreedom(music?.temperature);
   transcript = {
     abc: String(req.score),
     duration: Number(req.duration ?? 0),
@@ -2484,7 +2579,7 @@ async function loadCoverSettings(title: string, caption: string, req: Record<str
     source: sourcePath ?? "",
     warnings: null,
     secs: 0,
-    plan,
+    plan: c.score_from === "hum" ? "hum" : plan,
   };
   cv.scoreText.value = String(req.score);
   cv.scoreInfo.textContent = "from the take";
@@ -2500,6 +2595,267 @@ cv.scoreRedo.addEventListener("click", (e) => {
   transcript = null;
   void transcribe();
 });
+
+// ---------------------------------------------------------- hum recorder
+// SPEC §6.6: hum a melody to MusicMaxxer's click, then cover it with Flash.
+// The webview records the microphone (Web Audio, so it shares a clock with
+// the click) and Rust saves the WAV; hum_transcribe scores it at this tempo.
+
+const rec = {
+  open: $<HTMLButtonElement>("recOpen"),
+  panel: $<HTMLDivElement>("recPanel"),
+  bpm: $<HTMLInputElement>("recBpm"),
+  beats: $<HTMLSelectElement>("recBeats"),
+  click: $<HTMLInputElement>("recClick"),
+  btn: $<HTMLButtonElement>("recBtn"),
+  status: $<HTMLSpanElement>("recStatus"),
+  level: $<HTMLElement>("recLevel"),
+  audio: $<HTMLAudioElement>("recAudio"),
+};
+const REC_KEY = "musicmaxxer.hum";
+const REC_MAX_SECS = 600;
+
+interface HumTake {
+  ctx: AudioContext;
+  stream: MediaStream;
+  node: ScriptProcessorNode;
+  chunks: Float32Array[];
+  /** Context time of the first captured sample. */
+  firstAt: number | null;
+  /** Context time of the first downbeat after the count-in. */
+  startAt: number;
+  beat: number;
+  beats: number;
+  bpm: number;
+  nextClick: number;
+  clickN: number;
+  timer: number;
+}
+let live: HumTake | null = null;
+
+function restoreRec() {
+  try {
+    const s = JSON.parse(localStorage.getItem(REC_KEY) ?? "{}");
+    if (s.bpm) rec.bpm.value = String(s.bpm);
+    if (s.beats) rec.beats.value = String(s.beats);
+    if (typeof s.click === "boolean") rec.click.checked = s.click;
+  } catch {}
+}
+
+function saveRec() {
+  localStorage.setItem(
+    REC_KEY,
+    JSON.stringify({ bpm: rec.bpm.value, beats: rec.beats.value, click: rec.click.checked }),
+  );
+}
+
+/** A short, high blip: well above any hummed note, so Basic Pitch ignores it. */
+function click(ctx: AudioContext, at: number, accent: boolean) {
+  const osc = ctx.createOscillator();
+  const gain = ctx.createGain();
+  osc.frequency.value = accent ? 2400 : 1800;
+  gain.gain.setValueAtTime(0.0001, at);
+  gain.gain.exponentialRampToValueAtTime(accent ? 0.5 : 0.3, at + 0.002);
+  gain.gain.exponentialRampToValueAtTime(0.0001, at + 0.05);
+  osc.connect(gain).connect(ctx.destination);
+  osc.start(at);
+  osc.stop(at + 0.06);
+}
+
+/** Schedule clicks a little ahead of time, and keep the status line current. */
+function tick() {
+  const t = live;
+  if (!t) return;
+  const now = t.ctx.currentTime;
+  while (t.nextClick < now + 0.25 && (rec.click.checked || t.nextClick < t.startAt - 1e-6)) {
+    click(t.ctx, t.nextClick, t.clickN % t.beats === 0);
+    t.nextClick += t.beat;
+    t.clickN++;
+  }
+  // With the click off, keep the counter moving so turning it on stays in time.
+  while (t.nextClick < now) {
+    t.nextClick += t.beat;
+    t.clickN++;
+  }
+  if (now < t.startAt) {
+    const n = Math.min(t.beats, Math.floor((now - (t.startAt - t.beats * t.beat)) / t.beat) + 1);
+    rec.status.textContent = `Count-in ${Math.max(n, 1)} of ${t.beats}…`;
+  } else {
+    const secs = now - t.startAt;
+    const bar = Math.floor(secs / (t.beat * t.beats)) + 1;
+    rec.status.textContent = `Recording ${mmss(secs)} · bar ${bar}`;
+    if (secs > REC_MAX_SECS) void stopRecording();
+  }
+}
+
+async function startRecording() {
+  if (live || generating) return;
+  clearNotices();
+  const bpm = Math.round(Number(rec.bpm.value));
+  const beats = Number(rec.beats.value) || 4;
+  if (!(bpm >= 40 && bpm <= 240)) {
+    notice("error", "<strong>Pick a tempo between 40 and 240 BPM.</strong>");
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    notice(
+      "error",
+      "<strong>This window can't reach a microphone.</strong> Record the hum in another app and use Choose… instead.",
+    );
+    return;
+  }
+  saveRec();
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      // Raw input: echo cancelling and noise suppression smear a held note.
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1 },
+    });
+  } catch (e) {
+    notice(
+      "error",
+      `<strong>MusicMaxxer couldn't open the microphone.</strong> Allow it in System Settings → Privacy &amp; Security → Microphone, then try again. (${escapeHtml(String(e))})`,
+    );
+    return;
+  }
+  const ctx = new AudioContext();
+  await ctx.resume();
+  const source = ctx.createMediaStreamSource(stream);
+  const node = ctx.createScriptProcessor(4096, 1, 1);
+  const beat = 60 / bpm;
+  const firstClick = ctx.currentTime + 0.2;
+  const t: HumTake = {
+    ctx,
+    stream,
+    node,
+    chunks: [],
+    firstAt: null,
+    startAt: firstClick + beats * beat,
+    beat,
+    beats,
+    bpm,
+    nextClick: firstClick,
+    clickN: 0,
+    timer: 0,
+  };
+  node.onaudioprocess = (e) => {
+    const data = e.inputBuffer.getChannelData(0);
+    // The buffer has just been filled: its first sample is one buffer ago.
+    if (t.firstAt === null) t.firstAt = ctx.currentTime - data.length / ctx.sampleRate;
+    t.chunks.push(new Float32Array(data));
+    let peak = 0;
+    for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i]!));
+    rec.level.style.width = `${Math.min(100, Math.round(Math.sqrt(peak) * 100))}%`;
+    rec.level.classList.toggle("hot", peak > 0.95);
+  };
+  source.connect(node);
+  node.connect(ctx.destination); // a ScriptProcessor only runs when connected; it outputs silence
+  live = t;
+  t.timer = window.setInterval(tick, 40);
+  tick();
+  rec.btn.textContent = "■ Stop";
+  rec.btn.classList.add("is-on");
+  rec.audio.hidden = true;
+  refreshCoverGenerate();
+}
+
+async function stopRecording() {
+  const t = live;
+  if (!t) return;
+  live = null;
+  window.clearInterval(t.timer);
+  t.node.onaudioprocess = null;
+  t.node.disconnect();
+  for (const track of t.stream.getTracks()) track.stop();
+  const rate = t.ctx.sampleRate;
+  await t.ctx.close();
+  rec.btn.textContent = "● Record";
+  rec.btn.classList.remove("is-on");
+  rec.level.style.width = "0";
+  refreshCoverGenerate();
+
+  // Keep what came after the count-in.
+  const all = new Float32Array(t.chunks.reduce((n, c) => n + c.length, 0));
+  let o = 0;
+  for (const c of t.chunks) {
+    all.set(c, o);
+    o += c.length;
+  }
+  const skip = Math.max(0, Math.round(((t.startAt - (t.firstAt ?? t.startAt)) * rate)));
+  const samples = all.subarray(Math.min(skip, all.length));
+  if (samples.length < rate * 1) {
+    rec.status.textContent = "Too short: stopped during the count-in. Try again.";
+    return;
+  }
+  rec.status.textContent = "Saving…";
+  try {
+    const path = await invoke<string>("save_recording", wav(samples, rate), {
+      headers: { "x-bpm": String(t.bpm), "x-beats": String(t.beats) },
+    });
+    hums.set(path, { bpm: t.bpm, beats: t.beats });
+    useHum(path, samples.length / rate, t.bpm);
+  } catch (e) {
+    rec.status.textContent = "Couldn't save the recording.";
+    notice("error", escapeHtml(String(e)));
+  }
+}
+
+/** Make a fresh hum the Cover tab's recording, ready for a Flash preset. */
+function useHum(path: string, secs: number, bpm: number) {
+  sourcePath = path;
+  transcript = null;
+  cover.source.textContent = `Hum · ${mmss(secs)} at ${bpm} BPM`;
+  cover.source.title = path;
+  if (!cover.title.value.trim()) cover.title.value = "Hummed melody";
+  // A hum is a melody: Flash writes the chords.
+  if (!isFlashPreset(currentPreset()) || currentPreset()?.plan !== "melody") {
+    const p = presets.find((x) => x.engine === "flash" && x.plan === "melody");
+    if (p) {
+      cover.preset.value = p.id;
+      applyPreset(false);
+    }
+  }
+  rec.audio.src = convertFileSrc(path);
+  rec.audio.hidden = false;
+  rec.status.textContent = `Saved ${mmss(secs)}. Listen back, or record again.`;
+  paintCoverEngine();
+  refreshCoverGenerate();
+}
+
+/** 16-bit mono WAV. */
+function wav(samples: Float32Array, rate: number): Uint8Array {
+  const out = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(out);
+  const text = (at: number, s: string) => {
+    for (let i = 0; i < s.length; i++) v.setUint8(at + i, s.charCodeAt(i));
+  };
+  text(0, "RIFF");
+  v.setUint32(4, 36 + samples.length * 2, true);
+  text(8, "WAVE");
+  text(12, "fmt ");
+  v.setUint32(16, 16, true);
+  v.setUint16(20, 1, true);
+  v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true);
+  v.setUint32(28, rate * 2, true);
+  v.setUint16(32, 2, true);
+  v.setUint16(34, 16, true);
+  text(36, "data");
+  v.setUint32(40, samples.length * 2, true);
+  for (let i = 0; i < samples.length; i++) {
+    const x = Math.max(-1, Math.min(1, samples[i]!));
+    v.setInt16(44 + i * 2, x < 0 ? x * 0x8000 : x * 0x7fff, true);
+  }
+  return new Uint8Array(out);
+}
+
+rec.open.addEventListener("click", () => {
+  rec.panel.hidden = !rec.panel.hidden;
+  rec.open.setAttribute("aria-expanded", String(!rec.panel.hidden));
+});
+rec.btn.addEventListener("click", () => void (live ? stopRecording() : startRecording()));
+for (const el of [rec.bpm, rec.beats, rec.click]) el.addEventListener("change", saveRec);
+restoreRec();
 
 // ------------------------------------------------------------------- boot
 

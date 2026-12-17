@@ -48,7 +48,7 @@ struct Progress {
 
 /// One line from the bridge.
 #[derive(Debug, Deserialize)]
-struct BridgeEvent {
+pub(crate) struct BridgeEvent {
     event: String,
     #[serde(default)]
     stage: String,
@@ -59,7 +59,7 @@ struct BridgeEvent {
     #[serde(default)]
     log: Option<String>,
     #[serde(flatten)]
-    rest: serde_json::Map<String, serde_json::Value>,
+    pub(crate) rest: serde_json::Map<String, serde_json::Value>,
 }
 
 fn yue_python(root: &Path) -> PathBuf {
@@ -182,7 +182,7 @@ pub fn set_engines_root(
 
 /// Run the bridge, relay its stages as `cover-progress`, and return its
 /// `done` line. Cancel kills it.
-async fn run_bridge(
+pub(crate) async fn run_bridge(
     app: &tauri::AppHandle,
     state: &AppState,
     python: &Path,
@@ -252,7 +252,7 @@ async fn run_bridge(
     }
 }
 
-fn scratch(kind: &str) -> Result<PathBuf, Failure> {
+pub(crate) fn scratch(kind: &str) -> Result<PathBuf, Failure> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())

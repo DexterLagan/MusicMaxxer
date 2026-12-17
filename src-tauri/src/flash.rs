@@ -681,6 +681,28 @@ async fn follow(app: tauri::AppHandle, id: String, ctx: Arc<JobContext>) {
                 v
             }
             Err(e) => {
+                // A song still waiting in Flash's queue has no event log yet,
+                // so /events answers 400 "No such file or directory". Its own
+                // record still answers: keep waiting while it says queued.
+                if let Some(status) = session_status(&state, &id).await {
+                    misses = 0;
+                    if status == "failed" {
+                        u.status = status;
+                        u.label = "Failed".into();
+                        u.error = Some(e.message);
+                        let _ = app.emit("flash-job", &u);
+                        break;
+                    }
+                    if u.status != status {
+                        u.status = status;
+                        let _ = app.emit("flash-job", &u);
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                        _ = ctx.discard.cancelled() => {}
+                    }
+                    continue;
+                }
                 misses += 1;
                 if misses >= 30 {
                     u.status = "failed".into();
@@ -771,6 +793,15 @@ async fn follow(app: tauri::AppHandle, id: String, ctx: Arc<JobContext>) {
     state.flash.jobs.lock().unwrap().remove(&id);
     state.flash.live.lock().unwrap().remove(&id);
     clear_previews(&id, None);
+}
+
+/// A song's status from its record (`GET /api/sessions/{id}`), which exists
+/// from the moment Flash accepts it, unlike its event log.
+async fn session_status(state: &AppState, id: &str) -> Option<String> {
+    let song = state.flash.get(&format!("/api/sessions/{id}")).await.ok()?;
+    song.get("status")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
 }
 
 async fn save(
@@ -908,10 +939,8 @@ pub async fn flash_retake(
         .and_then(Value::as_str)
         .ok_or_else(|| plain("Only Flash takes can be retaken.".to_owned()))?
         .to_owned();
-    let mut body = json!({ "seconds": seconds.max(0.0) });
-    if let Some(s) = seed {
-        body["seed"] = json!(s);
-    }
+    // Flash's retake requires a seed (its own CLI draws one when none is given).
+    let body = json!({ "seconds": seconds.max(0.0), "seed": retake_seed(seed) });
     let reply = state
         .flash
         .post(&format!("/api/sessions/{session}/retake"), &body)
@@ -947,6 +976,23 @@ pub async fn flash_retake(
         ids: vec![id],
         options: reply.get("options").cloned().unwrap_or(Value::Null),
     })
+}
+
+/// The given seed, or a fresh one in Flash's range (0 to i32::MAX) when the
+/// user asked for a new one.
+fn retake_seed(seed: Option<i64>) -> i64 {
+    match seed {
+        Some(s) if s >= 0 => s,
+        _ => {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            // Mix the clock so takes started in the same second still differ.
+            let mixed = (nanos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
+            (mixed % i32::MAX as u64) as i64
+        }
+    }
 }
 
 /// A take's request as it was sent, for loading its exact settings back.
@@ -1128,6 +1174,15 @@ mod tests {
             options: Map::new(),
             score: None,
             cover: None,
+        }
+    }
+
+    #[test]
+    fn retake_always_sends_a_seed() {
+        assert_eq!(retake_seed(Some(42)), 42);
+        for s in [None, Some(-1)] {
+            let drawn = retake_seed(s);
+            assert!((0..i32::MAX as i64).contains(&drawn));
         }
     }
 

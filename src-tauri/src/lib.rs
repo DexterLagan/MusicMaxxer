@@ -21,6 +21,7 @@ use studio::{Credential, Keychain, Library, Recipe, SecretStore, Settings, Store
 use tokio_util::sync::CancellationToken;
 
 mod flash;
+mod hum;
 mod local_cover;
 
 pub struct AppState {
@@ -530,6 +531,9 @@ pub fn run() {
             flash::flash_prompts,
             flash::flash_prompt,
             flash::take_request,
+            hum::save_recording,
+            hum::recording_info,
+            hum::hum_transcribe,
             set_engine
         ])
         .build(tauri::generate_context!())
